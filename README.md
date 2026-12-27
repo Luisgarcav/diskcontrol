@@ -84,7 +84,9 @@ out/diskcontrol --resumen ~/Descargas    # lo mismo en texto, sin ventana
 - No guarda el escaneo entre sesiones: cada vez que se abre, escanea de nuevo.
 - Solo Linux. Lo que no se copió de disktree está al final del [mapa](docs/mapa-disktree.md).
 
-## Licencias de terceros
+## Licencia
+
+[MIT](LICENSE). Lo que viene de otros conserva la suya.
 
 Las tablas de clasificación siguen las de disktree, con [licencia MIT](docs/LICENSE-disktree.txt). diskcontrol no es un proyecto oficial de disktree ni de Blood.
 
