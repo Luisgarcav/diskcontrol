@@ -95,7 +95,7 @@ Marcar una carpeta absorbe las marcas que haya dentro, así nada se cuenta dos v
 | Mosaico, niveles, ocultos, modos y filtro | Sí |
 | Clasificación, recuperables y sugerencias | Sí, sin el análisis de worktrees de agentes. Una carpeta ya no pasa a ser «Caché» por tener una caché dentro |
 | Marcas, revisión, papelera, borrado definitivo y sus protecciones | Sí |
-| Caché del escaneo entre sesiones | No |
+| Caché del escaneo entre sesiones | No, a propósito |
 | Zoom continuo con la rueda | No; la rueda entra y sale de carpetas |
 | Marcar con el botón central y abrir en el gestor de archivos con el derecho | No; en Wayland la interfaz de Blood solo recibe el izquierdo. Se marca con `ctrl` + clic y se abre con `o` |
 | Información de git en el panel | No |

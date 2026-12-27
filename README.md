@@ -8,36 +8,15 @@ Cada pieza es una carpeta o un archivo y su área es lo que ocupa. Las rayadas s
 
 ## Frente a disktree
 
-Para escanear, diskcontrol es más rápido. disktree lo hace con mucha menos memoria y, como guarda el escaneo, reabre una carpeta enorme en una fracción del tiempo.
+Escanea más rápido y con menos memoria, siempre desde cero y sin guardar nada en el disco.
 
-**Abrir la ventana**, desde que se lanza hasta que el mapa está completo y la app en reposo:
+![Abrir la ventana. En /usr: diskcontrol 0.14 s, disktree la primera vez 1.14 s, con caché 0.36 s. En ~/.local: 0.49 s, 6.89 s y 1.31 s.](docs/graficas/abrir.png)
 
-| Carpeta | diskcontrol | disktree, primera vez | disktree, con su caché |
-|---|---:|---:|---:|
-| `/usr`, 340 mil archivos | **0.20 s** | 1.14 s | 0.36 s |
-| `~/.local`, 1.7 millones | **0.55 s** | 6.89 s | 1.31 s |
+![Pico de memoria al escanear. En /usr: diskcontrol 20 MiB, disktree sin caché 21 MiB, con caché 24 MiB. En ~/.local: 99, 134 y 331 MiB. En la carpeta personal: 262, 312 y 450 MiB.](docs/graficas/memoria.png)
 
-La primera vez de disktree incluye guardar su caché, y mientras tanto ya enseña un mapa parcial. Con la ventana abierta los dos ocupan casi lo mismo: unos 155 MiB en `/usr` y 370 MiB en `~/.local`.
+disktree guarda el escaneo, y con eso gana al reabrir una carpeta enorme: con 8.7 millones de archivos tarda 2.7 s, y diskcontrol, desde cero, 16.6 s. Sin esa caché, disktree tarda 26 s.
 
-**Solo escanear**, sin ventana (`diskcontrol --resumen` y `disktree-cli`), tiempo y pico de memoria:
-
-| Carpeta | diskcontrol | disktree, sin caché | disktree, con su caché |
-|---|---:|---:|---:|
-| `/usr`, 340 mil archivos | 97 ms, 71 MiB | 122 ms, **21 MiB** | **74 ms**, 24 MiB |
-| `~/.local`, 1.7 millones | **0.54 s**, 478 MiB | 1.43 s, **134 MiB** | 0.94 s, 331 MiB |
-| Carpeta personal, 8.7 millones | 22.3 s, 1158 MiB | 26.0 s, **312 MiB** | **2.7 s**, 450 MiB |
-
-En la carpeta personal, la ventaja sobre disktree sin caché es pequeña: los tiempos de uno y otro se solapan (21.3–24.1 s y 23.3–30.4 s).
-
-Cómo se midió:
-
-- disktree 1.6.0, commit `8bc10da`, compilado en modo release. Portátil con Ryzen 9 8945HS de 16 hilos, 16 GB de memoria y NVMe con btrfs cifrado, el 26 de diciembre de 2026.
-- Medianas de 5 rondas con ventana y 9 sin ella; en la carpeta personal, 4 sin caché y 3 con ella. Siempre con los datos del disco ya en la memoria del sistema, salvo lo que no cabe en la carpeta personal. No se midió recién encendido el equipo.
-- Los dos suman los mismos bytes en `/usr` y en `~/.local`. diskcontrol cuenta además los enlaces simbólicos como archivos.
-- disktree usa 8 hilos por omisión y diskcontrol 16. Con 16, disktree tardó casi lo mismo.
-- En un portátil con una NVIDIA dormida, abrir cualquiera de los dos tarda casi 2 s más. La prueba la mantiene despierta.
-
-Se repite con [`scripts/bench`](scripts/bench) y [`scripts/bench-ventana`](scripts/bench-ventana). disktree también hace cosas que diskcontrol no: macOS y Windows, equipos remotos por SSH, terminal interactiva y zoom continuo.
+En [Rendimiento](docs/rendimiento.md) están todas las cifras, cómo se midieron y de dónde sale la diferencia. disktree también hace cosas que diskcontrol no: macOS y Windows, equipos remotos por SSH, terminal interactiva y zoom continuo.
 
 ## Empezar
 
@@ -80,8 +59,8 @@ out/diskcontrol --resumen ~/Descargas    # lo mismo en texto, sin ventana
 
 ## Límites
 
-- Un árbol muy grande ocupa memoria: con 8.5 millones de archivos el pico fue de 1.4 GB.
-- No guarda el escaneo entre sesiones: cada vez que se abre, escanea de nuevo.
+- No guarda el escaneo entre sesiones, a propósito: cada vez que se abre, escanea de nuevo.
+- El tope de memoria del escaneo necesita systemd y cgroup v2. Sin ellos funciona igual, pero una carpeta enorme tarda más.
 - Solo Linux. Lo que no se copió de disktree está al final del [mapa](docs/mapa-disktree.md).
 
 ## Licencia

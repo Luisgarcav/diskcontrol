@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+"""Dibuja las gráficas de docs/graficas a partir de docs/graficas/cifras.json.
+
+    scripts/graficas
+
+Las barras se graban con la misma trama, tinta y letra que el mapa de la app: es el semitono de
+app/print.blood llevado a Python. Solo necesita ImageMagick (`magick`).
+"""
+
+import json
+import pathlib
+import subprocess
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+OUT = ROOT / "docs/graficas"
+FONTS = ROOT / "assets/fonts"
+
+# De app/palette.blood.
+PAPER, INK, SOFT, FAINT = 0x0B0B0B, 0xF2F2F2, 0xA8A8A8, 0x7C7C7C
+RED, BONE, GREY = 0xE8243F, 0xE8E4DA, 0x8D877D
+
+# Tinta y trama de cada programa, siempre las mismas en todas las gráficas.
+LOOKS = {
+    "diskcontrol": (RED, "puntos", 256),
+    "disktree": (BONE, "puntos", 150),
+    "caché": (GREY, "rayas", 230),
+}
+
+BAYER = [
+    0, 32, 8, 40, 2, 34, 10, 42, 48, 16, 56, 24, 50, 18, 58, 26,
+    12, 44, 4, 36, 14, 46, 6, 38, 60, 28, 52, 20, 62, 30, 54, 22,
+    3, 35, 11, 43, 1, 33, 9, 41, 51, 19, 59, 27, 49, 17, 57, 25,
+    15, 47, 7, 39, 13, 45, 5, 37, 63, 31, 55, 23, 61, 29, 53, 21,
+]
+
+# Medidas en píxeles de imagen, que se enseña a algo más de la mitad de tamaño.
+WIDTH, PAD = 1400, 56
+DOT = 3
+BAR = 14 * DOT
+STEP = 60
+LEFT = 470
+VALUE = 200
+LONGEST = WIDTH - PAD - VALUE - LEFT
+
+
+def scramble(x, y, seed):
+    m = 0xFFFFFFFF
+    h = (x * 0x9E3779B1 & m) ^ (y * 0x85EBCA77 & m) ^ (seed * 0xC2B2AE3D & m)
+    h = (h ^ (h >> 15)) * 0x2C1B3C6D & m
+    return (h ^ (h >> 13)) & 255
+
+
+def blend(a, b, t):
+    return sum((((a >> s & 255) * (256 - t) + (b >> s & 255) * t) >> 8) << s for s in (16, 8, 0))
+
+
+def engrave(wide, tall, screen, level, seed):
+    """Qué puntos de una barra de `wide` por `tall` llevan tinta. Como `engrave` en la app."""
+    for y in range(tall):
+        base = level - level * 160 // 256 * y // tall
+        gy, ty = y // 5, y % 5 * 51
+        for x in range(wide):
+            # El canto de arriba y el extremo van enteros: el extremo es el dato.
+            if y == 0 or x == wide - 1:
+                yield x, y
+                continue
+            gx, tx = x // 16, x % 16 * 16
+            left, right = (
+                (scramble(k, gy, seed) * (255 - ty) + scramble(k, gy + 1, seed) * ty) >> 8 for k in (gx, gx + 1)
+            )
+            blot = (left * (256 - tx) + right * tx) >> 8
+            amount = base * (150 + blot * 212 // 256) // 256
+            mark = (x + y) % 6 * 42 + 10 if screen == "rayas" else BAYER[(y & 7) * 8 + (x & 7)] * 4 + 2
+            if amount > mark:
+                yield x, y
+
+
+class Sheet:
+    def __init__(self, height):
+        self.height = height
+        self.px = bytearray(PAPER.to_bytes(3, "big") * (WIDTH * height))
+        self.words = []
+
+    def bar(self, x, y, length, look, seed):
+        ink, screen, level = LOOKS[look]
+        wide = max(2, round(length / DOT))
+        ground = blend(PAPER, ink, 20).to_bytes(3, "big") * (wide * DOT)
+        for row in range(y, y + BAR):
+            at = (row * WIDTH + x) * 3
+            self.px[at:at + len(ground)] = ground
+        dot = ink.to_bytes(3, "big") * DOT
+        for dx, dy in engrave(wide, BAR // DOT, screen, level, seed):
+            for row in range(y + dy * DOT, y + dy * DOT + DOT):
+                at = (row * WIDTH + x + dx * DOT) * 3
+                self.px[at:at + len(dot)] = dot
+        return x + wide * DOT
+
+    def text(self, x, y, words, font="OpenMonoKinky-Regular.ttf", size=30, ink=SOFT):
+        """`y` es la línea sobre la que se apoya la letra."""
+        self.words += [
+            "-font", str(FONTS / font), "-pointsize", str(size), "-fill", f"#{ink:06x}",
+            "-annotate", f"+{x}+{y}", words.replace("%", "%%"),
+        ]
+
+    def save(self, path):
+        head = f"P6 {WIDTH} {self.height} 255\n".encode()
+        # Sin fechas ni metadatos: las mismas cifras dan el mismo archivo.
+        subprocess.run(
+            ["magick", "ppm:-", "-density", "72", *self.words, "-strip", "-define", "png:exclude-chunks=date,time",
+             "-define", "png:compression-level=9", f"png24:{path}"],
+            input=head + bytes(self.px), check=True,
+        )
+
+
+def draw(chart):
+    groups = chart["grupos"]
+    top = 214
+    each = [58 + STEP * len(g["barras"]) + 46 for g in groups]
+    s = Sheet(top + sum(each) - 46 + PAD - 18)
+    s.text(PAD, 116, chart["título"].upper(), "Anton-Regular.woff2", 76, INK)
+    s.text(PAD, 164, chart["nota"], size=28, ink=FAINT)
+    shared = max(v for g in groups for _, _, v, _ in g["barras"]) if chart["misma_escala"] else None
+    y = top
+    for n, g in enumerate(groups):
+        s.text(PAD, y + 28, g["carpeta"], "OpenMono-Bold.ttf", 32, INK)
+        s.text(LEFT, y + 28, g["archivos"], ink=FAINT)
+        largest = shared or max(v for _, _, v, _ in g["barras"])
+        at = y + 58
+        for k, (look, name, value, shown) in enumerate(g["barras"]):
+            ours = look == "diskcontrol"
+            face = "OpenMono-Bold.ttf" if ours else "OpenMonoKinky-Regular.ttf"
+            s.text(PAD, at + 31, name, face, 30, INK if ours else SOFT)
+            end = s.bar(LEFT, at, value / largest * LONGEST, look, n * 7 + k + 1)
+            s.text(end + 20, at + 31, shown, face, 30, INK if ours else SOFT)
+            at += STEP
+        y += each[n]
+    s.save(OUT / f"{chart['archivo']}.png")
+
+
+for chart in json.loads((OUT / "cifras.json").read_text()):
+    draw(chart)
+    print(f"docs/graficas/{chart['archivo']}.png")

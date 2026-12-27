@@ -86,8 +86,8 @@ def measure(exe, path, cache, prefix):
 
 @contextlib.contextmanager
 def awake_gpu():
-    """Una NVIDIA de portátil dormida tarda casi dos segundos en despertar, y los paga la app que
-    se abra entonces, sea cual sea. Con nvidia-smi abierto no se duerme durante la prueba."""
+    """Una NVIDIA de portátil dormida tarda casi dos segundos en despertar, y disktree los paga si
+    se abre entonces; diskcontrol no la toca. Con nvidia-smi abierto no se duerme durante la prueba."""
     if not shutil.which("nvidia-smi"):
         yield
         return

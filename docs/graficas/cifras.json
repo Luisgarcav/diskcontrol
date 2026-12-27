@@ -1,0 +1,98 @@
+[
+  {
+    "archivo": "abrir",
+    "título": "Abrir la ventana",
+    "nota": "hasta el mapa completo · menos es mejor · cada carpeta, a su escala",
+    "misma_escala": false,
+    "grupos": [
+      {
+        "carpeta": "/usr",
+        "archivos": "340 mil archivos",
+        "barras": [
+          ["diskcontrol", "diskcontrol", 0.14, "0.14 s"],
+          ["disktree", "disktree, 1.ª vez", 1.14, "1.14 s"],
+          ["caché", "disktree, con caché", 0.36, "0.36 s"]
+        ]
+      },
+      {
+        "carpeta": "~/.local",
+        "archivos": "1.7 millones de archivos",
+        "barras": [
+          ["diskcontrol", "diskcontrol", 0.49, "0.49 s"],
+          ["disktree", "disktree, 1.ª vez", 6.89, "6.89 s"],
+          ["caché", "disktree, con caché", 1.31, "1.31 s"]
+        ]
+      }
+    ]
+  },
+  {
+    "archivo": "escanear",
+    "título": "Solo escanear",
+    "nota": "sin ventana · menos es mejor · cada carpeta, a su escala",
+    "misma_escala": false,
+    "grupos": [
+      {
+        "carpeta": "/usr",
+        "archivos": "340 mil archivos",
+        "barras": [
+          ["diskcontrol", "diskcontrol", 0.096, "96 ms"],
+          ["disktree", "disktree, sin caché", 0.122, "122 ms"],
+          ["caché", "disktree, con caché", 0.074, "74 ms"]
+        ]
+      },
+      {
+        "carpeta": "~/.local",
+        "archivos": "1.7 millones de archivos",
+        "barras": [
+          ["diskcontrol", "diskcontrol", 0.47, "0.47 s"],
+          ["disktree", "disktree, sin caché", 1.43, "1.43 s"],
+          ["caché", "disktree, con caché", 0.94, "0.94 s"]
+        ]
+      },
+      {
+        "carpeta": "Carpeta personal",
+        "archivos": "8.7 millones de archivos",
+        "barras": [
+          ["diskcontrol", "diskcontrol", 16.6, "16.6 s"],
+          ["disktree", "disktree, sin caché", 26.0, "26.0 s"],
+          ["caché", "disktree, con caché", 2.7, "2.7 s"]
+        ]
+      }
+    ]
+  },
+  {
+    "archivo": "memoria",
+    "título": "Memoria al escanear",
+    "nota": "pico del proceso · menos es mejor · todas a la misma escala",
+    "misma_escala": true,
+    "grupos": [
+      {
+        "carpeta": "/usr",
+        "archivos": "340 mil archivos",
+        "barras": [
+          ["diskcontrol", "diskcontrol", 20, "20 MiB"],
+          ["disktree", "disktree, sin caché", 21, "21 MiB"],
+          ["caché", "disktree, con caché", 24, "24 MiB"]
+        ]
+      },
+      {
+        "carpeta": "~/.local",
+        "archivos": "1.7 millones de archivos",
+        "barras": [
+          ["diskcontrol", "diskcontrol", 99, "99 MiB"],
+          ["disktree", "disktree, sin caché", 134, "134 MiB"],
+          ["caché", "disktree, con caché", 331, "331 MiB"]
+        ]
+      },
+      {
+        "carpeta": "Carpeta personal",
+        "archivos": "8.7 millones de archivos",
+        "barras": [
+          ["diskcontrol", "diskcontrol", 262, "262 MiB"],
+          ["disktree", "disktree, sin caché", 312, "312 MiB"],
+          ["caché", "disktree, con caché", 450, "450 MiB"]
+        ]
+      }
+    ]
+  }
+]
