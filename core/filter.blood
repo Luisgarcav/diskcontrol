@@ -15,53 +15,68 @@ pub struct Filter {
     pub bytes: u64
 }
 
+/// Su nombre coincide, pero aún no se sabe si cuenta.
+priv const HIT_NAME: u8 = 3u8
+
+/// Un estado por identificador, con los que coinciden de nombre en `HIT_NAME`.
+priv fn match_names(t: disk.Tree, text: str) -> Vec<u8> {
+    let hits: Vec<u8> = []
+    hits.resize_u8(t.chunks.len() * SPAN, HIT_NONE)
+    let low = std.text.ascii_lower_str(text)
+    let want: [u8] = low
+    let names = std.bytes.Bytes.new()
+    let ends: Vec<u32> = []
+    let one = Spelled.new()
+    for k in 0..t.chunks.len() {
+        // Todo el tramo de una vez: buscar en un texto seguido es mucho más rápido.
+        t.chunks[k].spell_all(t.speller, mut one, mut names, mut ends)
+        let at: u64 = 0
+        let i: u64 = 0
+        while i < ends.len() {
+            at = std.bytes.find(names.view_of(), at, names.len(), want)
+            if at >= names.len() { break }
+            while ends[i].to_u64() <= at { i += 1u64 }
+            hits[k * SPAN + i] = HIT_NAME
+            at = ends[i].to_u64() + 1u64
+            i += 1u64
+        }
+    }
+    hits
+}
+
 /// Busca `text` en los nombres sin distinguir mayúsculas ASCII.
 pub fn filter(t: disk.Tree, text: str) -> disk.Filter {
-    let hits: Vec<u8> = []
-    hits.resize_u8(t.nodes.len(), HIT_NONE)
-    let needle = std.text.ascii_lower_str(text)
-    let want: [u8] = needle
+    let hits = match_names(t, text)
+    hits[ROOT.to_u64()] = HIT_NONE
     let count: u64 = 0
     let bytes: u64 = 0
     // De arriba abajo: lo que está dentro de una coincidencia también lo es.
     for row in t.dirs {
-        let d = t.node(row.node)
         let inside = hits[row.node.to_u64()] == HIT_MATCH
-        for c in d.first..d.first + d.count {
-            if t.node(c).has(F_GONE) { continue }
-            if inside { hits[c.to_u64()] = HIT_MATCH; continue }
-            if !t.hidden_counted && t.node(c).hidden() { continue }
-            if !holds_fold(t.name_bytes(c), want) { continue }
-            hits[c.to_u64()] = HIT_MATCH
-            if hits[row.node.to_u64()] == HIT_NONE { hits[row.node.to_u64()] = HIT_HOLDS }
+        for c in row.first..row.first + row.count {
+            let at = c.to_u64()
+            if !inside && hits[at] == HIT_NONE { continue }
+            let n = t.node(c)
+            if n.has(F_GONE) { hits[at] = HIT_NONE; continue }
+            if inside { hits[at] = HIT_MATCH; continue }
+            if !t.hidden_counted && n.hidden() { hits[at] = HIT_NONE; continue }
+            hits[at] = HIT_MATCH
             count += 1u64
-            bytes += t.node(c).disk
+            bytes += n.disk
         }
     }
     // De abajo arriba: una carpeta sabe si guarda alguna.
     let i = t.dirs.len()
     while i > 0u64 {
         i -= 1u64
-        let id = t.dirs[i].node
-        if hits[id.to_u64()] == HIT_NONE { continue }
-        let mother = t.node(id).parent.to_u64()
-        if hits[mother] == HIT_NONE { hits[mother] = HIT_HOLDS }
+        let row = t.dirs[i]
+        if hits[row.node.to_u64()] != HIT_NONE { continue }
+        for c in row.first..row.first + row.count {
+            if hits[c.to_u64()] != HIT_NONE {
+                hits[row.node.to_u64()] = HIT_HOLDS
+                break
+            }
+        }
     }
     Filter { hits, count, bytes }
-}
-
-priv fn holds_fold(name: [u8], low: [u8]) -> bool {
-    if low.len == 0u64 { return true }
-    if name.len < low.len { return false }
-    for i in 0..name.len - low.len + 1u64 {
-        let k: u64 = 0
-        while k < low.len {
-            let b = name[i + k]
-            let l = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
-            if l != low[k] { break }
-            k += 1u64
-        }
-        if k == low.len { return true }
-    }
-    false
 }

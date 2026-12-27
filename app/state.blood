@@ -217,7 +217,7 @@ fn App.up(mut a: App) {
     let from = a.at
     a.behind.push(from)
     a.ahead.clear()
-    a.show(a.tree.node(from).parent, .Some(from))
+    a.show(a.tree.parent(from), .Some(from))
 }
 
 /// Un árbol nuevo: conserva la carpeta, la selección y las marcas que sigan existiendo.
@@ -304,7 +304,7 @@ priv fn App.settle(mut a: App, space: Option<disk.Space>) {
     a.marks = move left
     for o in a.outcomes {
         if !o.settled || o.why is .Some(_) { continue }
-        if a.tree.is_inside(a.at, o.node) { a.at = a.tree.node(o.node).parent }
+        if a.tree.is_inside(a.at, o.node) { a.at = a.tree.parent(o.node) }
         if a.picked is .Some(p) { if a.tree.is_inside(p, o.node) { a.picked = .None } }
         a.tree.forget(o.node)
     }
@@ -397,11 +397,11 @@ fn App.move_pick(mut a: App, dx: i32, dy: i32) {
     let me = a.tiles[from]
     let cx = me.rect.x + me.rect.w * 0.5
     let cy = me.rect.y + me.rect.h * 0.5
-    let mother = a.tree.node(me.node).parent
+    let mother = a.tree.parent(me.node)
     let best: Option<u32> = .None
     let best_cost: f32 = 1.0e12
     for t in a.tiles {
-        if t.node == me.node || t.kind is .Others { .. } || a.tree.node(t.node).parent != mother { continue }
+        if t.node == me.node || t.kind is .Others { .. } || a.tree.parent(t.node) != mother { continue }
         // Distancia del borde de una al de la otra en la dirección, y desvío en la transversal.
         let (ahead, aside): (f32, f32) = if dx != 0i32 {
             let gap = if dx > 0i32 { t.rect.x - (me.rect.x + me.rect.w) } else { me.rect.x - (t.rect.x + t.rect.w) }
@@ -424,7 +424,7 @@ fn App.move_pick(mut a: App, dx: i32, dy: i32) {
 fn App.sibling(mut a: App, step: i32) {
     if !a.ready { return }
     let mother = match a.picked {
-        .Some(p) => if p == disk.ROOT { a.at } else { a.tree.node(p).parent }
+        .Some(p) => if p == disk.ROOT { a.at } else { a.tree.parent(p) }
         .None => a.at
     }
     let kids = a.tree.ranked(mother, a.metric())
@@ -441,13 +441,13 @@ fn App.sibling(mut a: App, step: i32) {
 /// La carpeta a la que se entra desde la pieza `ix`.
 priv fn App.folder_of(a: App, ix: u64) -> u32 {
     let t = a.tiles[ix]
-    if t.kind is .File { a.tree.node(t.node).parent } else { t.node }
+    if t.kind is .File { a.tree.parent(t.node) } else { t.node }
 }
 
 /// La carpeta de primer nivel, dentro de la vista, que contiene la pieza `ix`.
 priv fn App.first_step(a: App, ix: u64) -> u32 {
     let n = a.folder_of(ix)
-    while n != a.at && a.tree.node(n).parent != a.at && n != disk.ROOT { n = a.tree.node(n).parent }
+    while n != a.at && a.tree.parent(n) != a.at && n != disk.ROOT { n = a.tree.parent(n) }
     n
 }
 
@@ -512,14 +512,14 @@ fn update(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.os.Libc
             // Lleva a la carpeta que lo contiene, para que se vea dónde está.
             a.picked = .Some(node)
             if a.picked_tile() is .None {
-                a.go(a.tree.node(node).parent)
+                a.go(a.tree.parent(node))
                 a.picked = .Some(node)
             }
         }
         .Go { node } => a.go(node)
         // Solo en el mapa: un Enter que llega tarde, con otra pantalla ya abierta, no confirma nada.
         .Open => if a.screen == .Explore {
-            if a.picked is .Some(p) { a.go(if a.tree.node(p).is_dir() { p } else { a.tree.node(p).parent }) }
+            if a.picked is .Some(p) { a.go(if a.tree.node(p).is_dir() { p } else { a.tree.parent(p) }) }
         }
         .Up => a.up()
         .Back => {
@@ -607,7 +607,7 @@ fn update(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.os.Libc
         .WholeDisk => if a.root != "/" && a.screen == .Explore { a.start_scan("/") }
         .ShowOutside => {
             let id = a.picked ?? a.at
-            if a.ready { a.outbox.push(.Show { path: a.tree.path(if a.tree.node(id).is_dir() { id } else { a.tree.node(id).parent }) }) }
+            if a.ready { a.outbox.push(.Show { path: a.tree.path(if a.tree.node(id).is_dir() { id } else { a.tree.parent(id) }) }) }
         }
         .Help => a.screen = if a.screen == .Help { .Explore } else if a.screen == .Explore { .Help } else { a.screen }
         .Quit => cmds.quit()

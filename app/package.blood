@@ -2,7 +2,7 @@ Package {
     name: "diskcontrol"
     version: "0.1.0"
     entry: "diskcontrol.main"
-    ffi: Ffi { symbols: [] }
+    ffi: Ffi { symbols: ["setenv"] }
     deps: [
         Dep { name: "disk", allow_ffi: true }
         Dep { name: "ui", allow_ffi: true }

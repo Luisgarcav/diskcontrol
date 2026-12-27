@@ -1,0 +1,59 @@
+namespace disk
+
+/// Una entrada distinta para cada `i`, con tamaños de todas las clases.
+priv fn sample_of(i: u64) -> (str, disk.Facts) {
+    let size = i * 37u64
+    let held = if i % 7u64 == 0u64 { 0u64 } else if i % 5u64 == 0u64 { (size + 511u64) / 512u64 * 512u64 }
+        else if i % 11u64 == 0u64 { size * 3u64 + 1u64 } else { (size + 4095u64) / 4096u64 * 4096u64 }
+    let big = if i % 101u64 == 0u64 { size + 0x1_0000_0000u64 } else { size }
+    ("nombre-$i.js", Facts { dir: false, disk: held, size: big, mtime: 1_700_000_000i64 + i.to_i64() })
+}
+
+priv fn holds(c: disk.Chunk, s: disk.Speller, at: u64, i: u64, mut one: disk.Spelled) -> bool {
+    let (name, f) = sample_of(i)
+    let (held, size) = c.file_sizes(at)
+    s.unpack(c.code_of(at), c.is_plain(at), false, mut one)
+    let want: [u8] = name
+    held == f.disk && size == f.size && c.mtime(at).to_i64() == f.mtime && std.bytes.eq(one.view_of(), want)
+}
+
+test "un tramo devuelve lo que se guardó, también después de partirlo" {
+    let s = Speller.new()
+    let one = Spelled.new()
+    let c = Chunk.empty()
+    for i in 0..3000u64 {
+        let (name, f) = sample_of(i)
+        let bytes: [u8] = name
+        c.add(s, bytes, f)
+    }
+    for i in 0..3000u64 { assert holds(c, s, i, i, mut one) }
+    // Ni en frontera de marca, ni en una entrada sin cifras aparte.
+    let tail = c.split_off(1237u64)
+    assert c.len() == 1237u64 && tail.len() == 1763u64
+    for i in 0..1237u64 { assert holds(c, s, i, i, mut one) }
+    for i in 0..1763u64 { assert holds(tail, s, i, i + 1237u64, mut one) }
+    // Por el final justo, también cuando ahí tocaría una marca nueva.
+    assert tail.split_off(1763u64).len() == 0u64 && tail.len() == 1763u64
+    let even = tail.split_off(1760u64)
+    assert even.len() == 3u64 && tail.split_off(1760u64).len() == 0u64 && holds(even, s, 0u64, 2997u64, mut one)
+    // La primera mitad sigue sirviendo para añadir.
+    let (name, f) = sample_of(9999u64)
+    let bytes: [u8] = name
+    c.add(s, bytes, f)
+    assert holds(c, s, 1237u64, 9999u64, mut one)
+}
+
+test "la dueña de cada entrada" {
+    let s = Speller.new()
+    let c = Chunk.empty()
+    let name: [u8] = b"x"
+    for _ in 0..10u64 { c.add(s, name, Facts { dir: false, disk: 0u64, size: 0u64, mtime: 0i64 }) }
+    c.own(0u64, 7u32)
+    c.own(1u64, 9u32)
+    c.own(6u64, 3u32)
+    assert c.owner(0u64) == 7u32 && c.owner(1u64) == 9u32 && c.owner(5u64) == 9u32 && c.owner(6u64) == 3u32 && c.owner(9u64) == 3u32
+}
+
+test "lo que ocupa una carpeta, en 16 bits" {
+    for bytes in [0u64, 4096u64, 12288u64, 512u64, 1536u64, 100u64 * 1024u64 * 1024u64] { assert unpack_own(pack_own(bytes)) == bytes }
+}

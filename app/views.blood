@@ -7,7 +7,7 @@ fn filter_id() -> ui.Id { ui.key("raiz").child("arriba").child("segunda").child(
 /// Cada tramo de la ruta es un botón. Si no caben, se quitan los del medio.
 priv fn crumbs(a: App, mut v: ui.View<Msg>, room: f32) {
     let chain: Vec<u32> = [a.at]
-    while chain[chain.len() - 1u64] != disk.ROOT { chain.push(a.tree.node(chain[chain.len() - 1u64]).parent) }
+    while chain[chain.len() - 1u64] != disk.ROOT { chain.push(a.tree.parent(chain[chain.len() - 1u64])) }
     chain.reverse()
     let font = ui.Font.sized(14.0, F_BOLD)
     let names: Vec<str> = []
@@ -135,7 +135,7 @@ priv fn selection(a: App, mut v: ui.View<Msg>) {
         }
         let small = ui.Font.sized(12.0, F_TEXT)
         v.text("donde", fit_end(mut v, a.tree.path(id), small, INNER_W), faint(mut v))
-        let mother = if id == disk.ROOT { n } else { a.tree.node(n.parent) }
+        let mother = if id == disk.ROOT { n } else { a.tree.node(a.tree.parent(id)) }
         let size = a.size_of(id)
         let whole = if a.apparent { mother.apparent } else { mother.disk }
         if id != disk.ROOT {
@@ -148,8 +148,8 @@ priv fn selection(a: App, mut v: ui.View<Msg>) {
         fact(mut v, "otro", if a.apparent { "ocupa" } else { "contenido" }, disk.human_size(if a.apparent { n.disk } else { n.apparent }))
         if n.is_dir() { fact(mut v, "archivos", "archivos", disk.human_count(n.files.to_u64())) }
         fact(mut v, "cambio", "último cambio", disk.human_age(n.mtime, a.now))
-        fact(mut v, "tipo", "tipo", n.kind().label())
-        if n.reclaim() is .Some(why) { note(mut v, "recuperable", "recuperable: ${why.label()}") }
+        fact(mut v, "tipo", "tipo", a.tree.kind(id).label())
+        if a.tree.reclaim(id) is .Some(why) { note(mut v, "recuperable", "recuperable: ${why.label()}") }
         if n.has(disk.F_OTHER_FS) { note(mut v, "fuera", "está en otro disco: no se escanea") }
         if n.has(disk.F_ERROR) { note(mut v, "sin-leer", "no se pudo leer entera") }
         v.row("acciones", ui.Box { gap: 8.0, pad: ui.Insets.xy(0.0, 6.0) }) { mut v =>

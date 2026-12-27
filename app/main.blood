@@ -186,8 +186,9 @@ pub fn main() -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Stdio,
         std.sys.Stdio.eprintln("No existe o no es una carpeta: $asked")
         return 1u8
     }
-    provide { std.tasks.PoolTasks, disk.VfsSys, disk.DiskEraser, ui.WindowHost } {
+    provide { std.tasks.PoolTasks, disk.VfsSys, disk.DiskEraser, EnvSet, ui.WindowHost } {
         if want.text { return summary(root) }
+        choose_gpu()
         let fence = fence_for(root)
         let app = App.new(root, move fence)
         if want.shot {

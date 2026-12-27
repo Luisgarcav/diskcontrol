@@ -6,7 +6,7 @@ fn line(s: str) -> bool needs { std.sys.Stdio } {
     try { std.sys.Stdio.write_out("$s\n")?; true } catch { std.sys.IoError { .. } => false }
 }
 
-pub fn summary(root: str) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, disk.VfsSys } {
+pub fn summary(root: str) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, disk.VfsSys } {
     let p = disk.Progress.new()
     let t: disk.Tree = match move disk.scan(root, p, true) {
         .Done { tree, notes } => {
@@ -37,7 +37,7 @@ pub fn summary(root: str) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, 
     let kids = t.ranked(disk.ROOT, .Disk)
     for i in 0..std.num.min(kids.len(), 10u64) {
         let n = t.node(kids[i].id)
-        line("  ${disk.human_size(n.disk)}\t${n.kind().label()}\t${t.name(kids[i].id)}")
+        line("  ${disk.human_size(n.disk)}\t${t.kind(kids[i].id).label()}\t${t.name(kids[i].id)}")
     }
     line("\nVale la pena mirar:")
     for h in disk.hints(t, 8u64) {

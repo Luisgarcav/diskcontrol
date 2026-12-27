@@ -1,0 +1,217 @@
+/// Un tramo del árbol: hasta `SPAN` entradas, en columnas.
+///
+/// Cada archivo cuesta diez bytes fijos más su nombre comprimido. Lo que se puede deducir no se
+/// guarda: lo ocupado sale del tamaño casi siempre, y la madre se busca en `starts`. Los tramos se
+/// llenan durante el escaneo y ya no se copian, así que el escaneo no necesita más memoria que el
+/// árbol que deja.
+namespace disk
+
+/// Entradas por tramo. Un identificador es el número del tramo y la posición, 16 bits cada uno.
+pub const SPAN: u64 = 65536u64
+/// Cada cuántas entradas se apunta dónde va su nombre.
+priv const STEP: u64 = 32u64
+/// En una carpeta que no se recorrió: no tiene fila en `Tree.dirs`.
+pub const NO_ROW: u32 = 0xffff_ffffu32
+
+/// El nombre va sin comprimir.
+priv const B_PLAIN: u8 = 64u8
+/// En un archivo, dos bits dicen cómo sale lo ocupado de lo que contiene. En una carpeta son
+/// `F_ERROR` y `F_OTHER_FS`.
+priv const B_FIT: u8 = 24u8
+/// Bloques enteros de 4 KiB.
+priv const FIT_4K: u8 = 0u8
+/// No ocupa nada: enlaces simbólicos en ext4, archivos vacíos por dentro.
+priv const FIT_NONE: u8 = 8u8
+/// Sectores enteros de 512.
+priv const FIT_512: u8 = 16u8
+/// Ninguna de las anteriores, o 4 GiB o más: las dos cifras están en `odd`.
+priv const FIT_ODD: u8 = 24u8
+
+pub struct Chunk {
+    /// Contenido en bytes, o posición en `odd`. En una carpeta, su fila en `Tree.dirs`.
+    priv sizes: std.bytes.Bytes
+    /// Última escritura, en segundos.
+    priv times: std.bytes.Bytes
+    priv flags: std.bytes.Bytes
+    /// Lo que mide cada nombre comprimido.
+    priv lens: std.bytes.Bytes
+    priv names: std.bytes.Bytes
+    /// Dónde empieza el nombre de una de cada `STEP` entradas.
+    priv marks: std.bytes.Bytes
+    /// Por cada carpeta que tiene hijos aquí: la posición del primero y su identificador.
+    priv starts: std.bytes.Bytes
+    priv owners: std.bytes.Bytes
+    /// Ocupado y contenido, ocho bytes cada uno.
+    priv odd: std.bytes.Bytes
+}
+
+/// Lo que se sabe de una entrada al leerla.
+@derive(Copy)
+pub struct Facts { pub dir: bool, pub disk: u64, pub size: u64, pub mtime: i64 }
+
+pub fn Chunk.empty() -> disk.Chunk {
+    Chunk {
+        sizes: std.bytes.Bytes.new(), times: std.bytes.Bytes.new(), flags: std.bytes.Bytes.new(), lens: std.bytes.Bytes.new(),
+        names: std.bytes.Bytes.new(), marks: std.bytes.Bytes.new(), starts: std.bytes.Bytes.new(), owners: std.bytes.Bytes.new(),
+        odd: std.bytes.Bytes.new(),
+    }
+}
+
+/// Con sitio reservado para llenarlo entero. El sistema no entrega la memoria hasta que se usa, así
+/// que sobra a propósito: agrandar una columna a medias la tendría dos veces.
+pub fn Chunk.roomy() -> disk.Chunk {
+    Chunk {
+        sizes: std.bytes.Bytes.with_capacity(SPAN * 4u64), times: std.bytes.Bytes.with_capacity(SPAN * 4u64),
+        flags: std.bytes.Bytes.with_capacity(SPAN), lens: std.bytes.Bytes.with_capacity(SPAN),
+        names: std.bytes.Bytes.with_capacity(SPAN * 64u64), marks: std.bytes.Bytes.with_capacity(SPAN / STEP * 4u64),
+        starts: std.bytes.Bytes.new(), owners: std.bytes.Bytes.new(), odd: std.bytes.Bytes.new(),
+    }
+}
+
+@inline pub fn Chunk.len(c: disk.Chunk) -> u64 { c.flags.len() }
+
+@inline priv fn word_at(b: std.bytes.Bytes, i: u64) -> u32 { std.bytes.load_u32_le(b.view_of(), i * 4u64) }
+@inline priv fn start_at(b: std.bytes.Bytes, i: u64) -> u64 { std.bytes.load_u16_le(b.view_of(), i * 2u64).to_u64() }
+
+@inline priv fn round_up(n: u64, to: u64) -> u64 { (n + to - 1u64) / to * to }
+
+/// Añade una entrada al final. Una carpeta queda sin fila hasta `set_row`.
+pub fn Chunk.add(mut c: disk.Chunk, s: disk.Speller, name: [u8], f: disk.Facts) {
+    if c.flags.len() % STEP == 0u64 { c.marks.push_u32_le(c.names.len().to_u32()) }
+    let before = c.names.len()
+    let flags = if s.pack(name, mut c.names) { B_PLAIN } else { 0u8 }
+    c.lens.push_byte((c.names.len() - before).to_u8())
+    if name.len > 0u64 && name[0] == '.' { flags = flags | F_HIDDEN }
+    if f.dir {
+        flags = flags | F_DIR
+        c.sizes.push_u32_le(NO_ROW)
+    } else {
+        let fit = if f.size > 0xffff_ffffu64 { FIT_ODD }
+            else if f.disk == round_up(f.size, 4096u64) { FIT_4K }
+            else if f.disk == 0u64 { FIT_NONE }
+            else if f.disk == round_up(f.size, 512u64) { FIT_512 }
+            else { FIT_ODD }
+        flags = flags | fit
+        if fit == FIT_ODD {
+            c.sizes.push_u32_le((c.odd.len() / 16u64).to_u32())
+            c.odd.push_u64_le(f.disk)
+            c.odd.push_u64_le(f.size)
+        } else { c.sizes.push_u32_le(f.size.to_u32()) }
+    }
+    c.flags.push_byte(flags)
+    c.times.push_u32_le(if f.mtime < 0i64 { 0u32 } else if f.mtime > 0xffff_fffei64 { 0xffff_fffeu32 } else { f.mtime.to_u32() })
+}
+
+@inline pub fn Chunk.raw_flags(c: disk.Chunk, at: u64) -> u8 { c.flags.byte(at) }
+@inline pub fn Chunk.set_flag(mut c: disk.Chunk, at: u64, flag: u8) { c.flags.set(at, c.flags.byte(at) | flag) }
+@inline pub fn Chunk.mtime(c: disk.Chunk, at: u64) -> u32 { word_at(c.times, at) }
+/// La fila en `Tree.dirs` de una carpeta, o `NO_ROW`.
+@inline pub fn Chunk.row(c: disk.Chunk, at: u64) -> u32 { word_at(c.sizes, at) }
+@inline pub fn Chunk.set_row(mut c: disk.Chunk, at: u64, row: u32) { c.sizes.put_u32_le(at * 4u64, row) }
+
+/// Lo ocupado y lo contenido por el archivo `at`.
+@inline
+pub fn Chunk.file_sizes(c: disk.Chunk, at: u64) -> (u64, u64) {
+    let flags = c.flags.byte(at)
+    if (flags & F_LINK) != 0u8 { return (0u64, 0u64) }
+    let size = word_at(c.sizes, at).to_u64()
+    let fit = flags & B_FIT
+    if fit == FIT_4K { return (round_up(size, 4096u64), size) }
+    if fit == FIT_NONE { return (0u64, size) }
+    if fit == FIT_512 { return (round_up(size, 512u64), size) }
+    (std.bytes.load_u64_le(c.odd.view_of(), size * 16u64), std.bytes.load_u64_le(c.odd.view_of(), size * 16u64 + 8u64))
+}
+
+/// El nombre comprimido de `at`.
+pub fn Chunk.code_of(c: disk.Chunk, at: u64) -> [u8] {
+    let from = word_at(c.marks, at / STEP).to_u64()
+    for i in at - at % STEP..at { from += c.lens.byte(i).to_u64() }
+    c.names.view_range(from, from + c.lens.byte(at).to_u64())
+}
+
+@inline pub fn Chunk.is_plain(c: disk.Chunk, at: u64) -> bool { (c.flags.byte(at) & B_PLAIN) != 0u8 }
+
+/// La primera de las `count` entradas desde `at` que se llama `code` y no se ha borrado.
+pub fn Chunk.seek(c: disk.Chunk, at: u64, count: u64, code: [u8], plain: bool) -> Option<u64> {
+    let from = word_at(c.marks, at / STEP).to_u64()
+    for i in at - at % STEP..at { from += c.lens.byte(i).to_u64() }
+    for i in at..at + count {
+        let len = c.lens.byte(i).to_u64()
+        if len == code.len && c.is_plain(i) == plain && (c.flags.byte(i) & F_GONE) == 0u8 && std.bytes.eq(c.names.view_range(from, from + len), code) { return .Some(i) }
+        from += len
+    }
+    .None
+}
+
+/// Apunta que las entradas desde `at` son de `owner`.
+pub fn Chunk.own(mut c: disk.Chunk, at: u64, owner: u32) {
+    c.starts.push_u16_le(at.to_u16())
+    c.owners.push_u32_le(owner)
+}
+
+/// La carpeta que contiene `at`.
+pub fn Chunk.owner(c: disk.Chunk, at: u64) -> u32 {
+    // La última que empieza en `at` o antes.
+    let lo: u64 = 0
+    let hi = c.starts.len() / 2u64
+    while hi - lo > 1u64 {
+        let mid = (lo + hi) / 2u64
+        if start_at(c.starts, mid) <= at { lo = mid } else { hi = mid }
+    }
+    word_at(c.owners, lo)
+}
+
+/// Separa las entradas desde `at`, que aún no tienen dueña, en un tramo nuevo.
+pub fn Chunk.split_off(mut c: disk.Chunk, at: u64) -> disk.Chunk {
+    let out = Chunk.roomy()
+    let end = c.len()
+    // Con el tramo justo lleno no hay nada que llevarse, ni marca que mirar.
+    if at == end { return out }
+    let from = word_at(c.marks, at / STEP).to_u64()
+    for i in at - at % STEP..at { from += c.lens.byte(i).to_u64() }
+    out.names.push_bytes(c.names.view_range(from, c.names.len()))
+    out.lens.push_bytes(c.lens.view_range(at, end))
+    out.flags.push_bytes(c.flags.view_range(at, end))
+    out.times.push_bytes(c.times.view_range(at * 4u64, end * 4u64))
+    let name: u64 = 0
+    // Las cifras aparte van en el mismo orden que las entradas: las de aquí son las últimas.
+    let odd_from: Option<u32> = .None
+    for i in at..end {
+        if (i - at) % STEP == 0u64 { out.marks.push_u32_le(name.to_u32()) }
+        name += c.lens.byte(i).to_u64()
+        let v = word_at(c.sizes, i)
+        let flags = c.flags.byte(i)
+        if (flags & F_DIR) == 0u8 && (flags & B_FIT) == FIT_ODD {
+            if odd_from is .None { odd_from = .Some(v) }
+            v -= odd_from ?? 0u32
+        }
+        out.sizes.push_u32_le(v)
+    }
+    if odd_from is .Some(o) {
+        out.odd.push_bytes(c.odd.view_range(o.to_u64() * 16u64, c.odd.len()))
+        c.odd.truncate(o.to_u64() * 16u64)
+    }
+    c.names.truncate(from)
+    c.lens.truncate(at)
+    c.flags.truncate(at)
+    c.times.truncate(at * 4u64)
+    c.sizes.truncate(at * 4u64)
+    c.marks.truncate((at + STEP - 1u64) / STEP * 4u64)
+    out
+}
+
+/// Todos los nombres en minúsculas, seguidos y con un cero detrás de cada uno. `ends` recibe
+/// dónde acaba cada cual.
+pub fn Chunk.spell_all(c: disk.Chunk, s: disk.Speller, mut one: disk.Spelled, mut text: std.bytes.Bytes, mut ends: Vec<u32>) {
+    text.clear()
+    ends.clear()
+    let from: u64 = 0
+    for i in 0..c.len() {
+        let to = from + c.lens.byte(i).to_u64()
+        s.unpack(c.names.view_range(from, to), c.is_plain(i), true, mut one)
+        text.push_bytes(one.view_of())
+        ends.push(text.len().to_u32())
+        text.push_byte(0u8)
+        from = to
+    }
+}

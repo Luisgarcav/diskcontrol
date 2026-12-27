@@ -1,0 +1,67 @@
+/// Qué gráfica usa la ventana.
+///
+/// En un portátil con dos, la NVIDIA suele estar dormida, y Vulkan y OpenGL la despiertan solo con
+/// preguntar qué gráficas hay: dos segundos de espera al abrir y unos 70 MB de sus bibliotecas en
+/// memoria, para acabar dibujando con la otra. Si la pantalla principal es de la otra, aquí se les
+/// dice que no la miren. Quien quiera la NVIDIA la pide con las mismas variables de siempre.
+namespace diskcontrol
+
+/// Con cualquiera de estas puesta, manda quien la puso.
+priv const CHOSEN: [str; 7] = [
+    "VK_LOADER_DRIVERS_DISABLE", "VK_LOADER_DRIVERS_SELECT", "VK_DRIVER_FILES", "VK_ICD_FILENAMES",
+    "__EGL_VENDOR_LIBRARY_FILENAMES", "__NV_PRIME_RENDER_OFFLOAD", "DRI_PRIME",
+]
+priv const MESA_EGL: str = "/usr/share/glvnd/egl_vendor.d/50_mesa.json"
+
+extern service EnvSet {
+    @target(os: "linux")
+    priv fn setenv(name: std.ffi.CStr, value: std.ffi.CStr, overwrite: i32) -> i32 fails { std.os.Errno } = "setenv";
+}
+
+/// Una gráfica: su controlador y si lleva la pantalla con la que arrancó el equipo.
+struct Card { driver: str, main: bool }
+
+/// Lo que hay que poner en el entorno; vacío si no hay que tocar nada.
+fn quiet_gpu(cards: Vec<Card>, mesa_egl: bool) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let idle = false
+    let main = ""
+    for c in cards {
+        if c.main { main = c.driver.clone() } else if c.driver == "nvidia" { idle = true }
+    }
+    let ours = main == "amdgpu" || main == "i915" || main == "xe"
+    if !idle || !ours { return out }
+    out.push(("VK_LOADER_DRIVERS_DISABLE", "*nvidia*"))
+    // Con `amdgpu` siempre hay Vulkan, así que OpenGL sobra. Una Intel antigua puede necesitarlo.
+    if main == "amdgpu" { out.push(("__EGL_VENDOR_LIBRARY_FILENAMES", "/dev/null")) }
+    else if mesa_egl { out.push(("__EGL_VENDOR_LIBRARY_FILENAMES", MESA_EGL)) }
+    out
+}
+
+priv fn cards() -> Vec<Card> needs { std.sys.Fs } {
+    let out: Vec<Card> = []
+    let found = (try { std.sys.Fs.list("/sys/class/drm")? }).ok() ?? []
+    for e in found {
+        // `card1` es una gráfica; `card1-DP-1`, una salida suya.
+        if !e.name.starts_with("card") || e.name.contains("-") { continue }
+        let dev = "/sys/class/drm/${e.name}/device"
+        let link = (try { std.sys.Fs.read_link("$dev/driver")? }).ok() ?? ""
+        let driver = (try { std.path.file_name(link)? }).ok() ?? ""
+        let boot = (try { std.sys.Fs.read_text("$dev/boot_vga")? }).ok() ?? ""
+        out.push(Card { driver, main: boot.trim() == "1" })
+    }
+    out
+}
+
+/// Hay que llamarla antes de abrir ninguna ventana.
+fn choose_gpu() needs { std.sys.Env, std.sys.Fs, EnvSet } {
+    for name in CHOSEN {
+        if std.sys.Env.var_non_empty(name) is .Some(_) { return }
+    }
+    let mesa = (try { std.sys.Fs.exists(MESA_EGL)? }).ok() ?? false
+    for (name, value) in quiet_gpu(cards(), mesa) {
+        let _ = (try {
+            provide { std.mem.Arena } { EnvSet.setenv(std.ffi.CStr.from_str(name)?, std.ffi.CStr.from_str(value)?, 1i32)? }
+        }).ok()
+    }
+}

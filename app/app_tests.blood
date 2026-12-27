@@ -9,7 +9,7 @@ priv fn put(path: str, size: u64) needs { std.sys.Fs } fails { std.sys.IoError }
 /// La app ya escaneada sobre una carpeta fija, siempre la misma: fuera del disco no cambia nada.
 ///
 ///     grande/{uno 400k, dentro/dos 300k}   mediano/tres 200k   chico 50k
-priv fn sample() -> App needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, disk.VfsSys } fails { std.sys.IoError } {
+priv fn sample() -> App needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks, disk.VfsSys } fails { std.sys.IoError } {
     let dir = "/tmp/diskcontrol-pruebas/app"
     std.sys.Fs.make_dir_all("$dir/grande/dentro")?
     std.sys.Fs.make_dir_all("$dir/mediano")?
@@ -278,4 +278,20 @@ priv fn reds(px: Vec<u32>) -> u64 {
     let n: u64 = 0
     for c in px { if c == RED { n += 1u64 } }
     n
+}
+
+test "la NVIDIA dormida se deja dormir" {
+    let amd = Card { driver: "amdgpu", main: true }
+    let intel = Card { driver: "i915", main: true }
+    let nvidia = Card { driver: "nvidia", main: false }
+    let set = quiet_gpu([nvidia.clone(), amd.clone()], true)
+    assert set.len() == 2u64 && set[0].0 == "VK_LOADER_DRIVERS_DISABLE" && set[1].1 == "/dev/null"
+    // Con una Intel se conserva el OpenGL de Mesa, por si no tiene Vulkan.
+    assert quiet_gpu([intel.clone(), nvidia.clone()], true)[1].1 == MESA_EGL
+    assert quiet_gpu([intel.clone(), nvidia.clone()], false).len() == 1u64
+    // Si lleva la pantalla, o es la única, se queda.
+    assert quiet_gpu([Card { driver: "nvidia", main: true }, Card { driver: "amdgpu", main: false }], true).len() == 0u64
+    assert quiet_gpu([nvidia.clone()], true).len() == 0u64
+    assert quiet_gpu([amd.clone()], true).len() == 0u64
+    assert quiet_gpu([], true).len() == 0u64
 }

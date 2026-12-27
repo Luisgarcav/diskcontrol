@@ -26,6 +26,14 @@ priv struct StatVfs {
 pub shareable extern service VfsSys {
     @target(os: "linux")
     priv fn statvfs(path: std.ffi.CStr, mut out: StatVfs) -> i32 fails { std.os.Errno } = "statvfs";
+    @target(os: "linux")
+    priv fn setpriority(which: i32, who: u32, prio: i32) -> i32 fails { std.os.Errno } = "setpriority";
+}
+
+/// Baja la prioridad del hilo que la llama, y solo la suya: en Linux, `setpriority` va por hilo.
+/// Con el equipo libre no se nota; con el equipo ocupado, el escritorio pasa delante.
+fn step_aside() needs { disk.VfsSys } {
+    let _ = (try { VfsSys.setpriority(0i32, 0u32, 10i32)? }).ok()
 }
 
 /// Espacio del volumen que contiene `path`.

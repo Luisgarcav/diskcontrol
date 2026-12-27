@@ -103,12 +103,21 @@ priv fn pack(k: disk.Kind, r: Option<disk.Reclaim>) -> u8 {
     k.code() | (hi << 4u8)
 }
 
-@inline pub fn Node.kind(n: disk.Node) -> disk.Kind { Kind.from_code(n.class & 15u8) }
+@inline priv fn kind_in(class: u8) -> disk.Kind { Kind.from_code(class & 15u8) }
 
-@inline pub fn Node.reclaim(n: disk.Node) -> Option<disk.Reclaim> {
-    let hi = n.class >> 4u8
+@inline priv fn reclaim_in(class: u8) -> Option<disk.Reclaim> {
+    let hi = class >> 4u8
     if hi == 0u8 { .None } else { .Some(Reclaim.from_code(hi - 1u8)) }
 }
+
+/// La clase de `id`: la suya si es una carpeta, y si no la de quien lo contiene.
+priv fn class_of(t: disk.Tree, id: u32) -> u8 {
+    let row = t.row_of(id) ?? (t.row_of(t.parent(id)) ?? 0u32)
+    t.dirs[row.to_u64()].class
+}
+
+pub fn Tree.kind(t: disk.Tree, id: u32) -> disk.Kind { kind_in(class_of(t, id)) }
+pub fn Tree.reclaim(t: disk.Tree, id: u32) -> Option<disk.Reclaim> { reclaim_in(class_of(t, id)) }
 
 /// El tipo que anuncia un nombre por sí solo.
 pub fn kind_of_name(name: str) -> Option<disk.Kind> {
@@ -140,15 +149,22 @@ pub fn kind_of_name(name: str) -> Option<disk.Kind> {
 }
 
 /// Un almacén de git se reconoce por su forma aunque se llame de otra manera.
-priv fn is_git_store(t: disk.Tree, id: u32) -> bool {
-    let objects: [u8] = b"objects"
-    let refs: [u8] = b"refs"
-    let head: [u8] = b"HEAD"
-    t.child_named(id, objects) is .Some(_) && t.child_named(id, refs) is .Some(_) && t.child_named(id, head) is .Some(_)
+priv fn is_git_store(t: disk.Tree, id: u32, marks: Vec<Coded>) -> bool {
+    for m in marks { if t.child_coded(id, m) is .None { return false } }
+    true
+}
+
+priv fn git_marks(s: disk.Speller) -> Vec<Coded> {
+    let out: Vec<Coded> = []
+    for name in ["HEAD", "objects", "refs"] {
+        let bytes: [u8] = name
+        out.push(Coded.new(s, bytes))
+    }
+    out
 }
 
 priv fn reclaim_of(t: disk.Tree, id: u32, name: str, parent: disk.Kind) -> Option<disk.Reclaim> {
-    let mother = t.node(id).parent
+    let mother = t.parent(id)
     match std.text.ascii_lower_str(name) {
         ".cache" | "cache" | "caches" | ".ccache" | ".sccache" | "_cacache" | "npm-cache" | "glcache" => .Some(.Regenerable)
         ".stversions" => .Some(.SyncHistory)
@@ -173,7 +189,7 @@ priv fn reclaim_of(t: disk.Tree, id: u32, name: str, parent: disk.Kind) -> Optio
 
 /// El tipo del hijo más grande con nombre conocido, bajando hasta tres niveles por el mayor. Tener
 /// una caché dentro no convierte a una carpeta en caché: `/usr/lib` no sobra por un `__pycache__`.
-priv fn dominant_kind(t: disk.Tree, dir: u32) -> Option<disk.Kind> {
+priv fn dominant_kind(t: disk.Tree, dir: u32, git: Vec<Coded>) -> Option<disk.Kind> {
     let at = dir
     for _ in 0..3u64 {
         let next: Option<u32> = .None
@@ -181,7 +197,7 @@ priv fn dominant_kind(t: disk.Tree, dir: u32) -> Option<disk.Kind> {
             if !t.node(r.id).is_dir() { continue }
             if next is .None { next = .Some(r.id) }
             if kind_of_name(t.name(r.id)) is .Some(k) && k != .Cache { return .Some(k) }
-            if is_git_store(t, r.id) { return .Some(.Git) }
+            if is_git_store(t, r.id, git) { return .Some(.Git) }
         }
         let .Some(n) = next else { return .None }
         at = n
@@ -189,27 +205,21 @@ priv fn dominant_kind(t: disk.Tree, dir: u32) -> Option<disk.Kind> {
     .None
 }
 
-/// Clasifica todo el árbol. Los archivos heredan la clase de su carpeta.
+/// Clasifica todas las carpetas. Los archivos no guardan nada: heredan la clase de la suya.
 pub fn classify(mut t: disk.Tree) {
+    let git = git_marks(t.speller)
     for i in 0..t.dirs.len() {
-        let dir = t.dirs[i].node
-        let d = t.node(dir)
-        let here = d.kind()
-        let here_reclaim = d.reclaim()
+        let d = t.dirs[i]
+        let here = kind_in(d.class)
         for c in d.first..d.first + d.count {
-            let n = t.node(c)
-            let class = d.class
-            if n.is_dir() {
-                let name = t.name(c)
-                let k: disk.Kind = match kind_of_name(name) {
-                    .Some(k) => k
-                    .None => if is_git_store(t, c) { .Git } else if dir == ROOT { dominant_kind(t, c) ?? .Other } else { here }
-                }
-                let r = if here_reclaim is .Some(_) { here_reclaim } else { reclaim_of(t, c, name, here) }
-                class = pack(k, r)
+            let .Some(row) = t.row_of(c) else { continue }
+            let name = t.name(c)
+            let k: disk.Kind = match kind_of_name(name) {
+                .Some(k) => k
+                .None => if is_git_store(t, c, git) { .Git } else if d.node == ROOT { dominant_kind(t, c, git) ?? .Other } else { here }
             }
-            n.class = class
-            t.nodes[c.to_u64()] = n
+            let r = if reclaim_in(d.class) is .Some(_) { reclaim_in(d.class) } else { reclaim_of(t, c, name, here) }
+            t.dirs[row.to_u64()].class = pack(k, r)
         }
     }
 }
@@ -225,12 +235,11 @@ pub fn hints(t: disk.Tree, max: u64) -> Vec<disk.Hint> {
     let out: Vec<Hint> = []
     for row in t.dirs {
         if row.node == ROOT { continue }
-        let n = t.node(row.node)
-        if n.has(F_GONE) { continue }
-        let .Some(why) = n.reclaim() else { continue }
-        if n.disk < HINT_MIN || t.node(n.parent).reclaim() is .Some(_) { continue }
+        if row.disk < HINT_MIN { continue }
+        let .Some(why) = reclaim_in(row.class) else { continue }
+        if t.node(row.node).has(F_GONE) || t.reclaim(t.parent(row.node)) is .Some(_) { continue }
         if !t.hidden_counted && has_hidden_part(t, row.node) { continue }
-        out.push(Hint { id: row.node, size: n.disk, why })
+        out.push(Hint { id: row.node, size: row.disk, why })
     }
     out.sort_unstable_by { a, b => if a.size != b.size { b.size.cmp(a.size) } else { a.id.cmp(b.id) } }
     out.truncate(max)
@@ -241,9 +250,8 @@ pub fn hints(t: disk.Tree, max: u64) -> Vec<disk.Hint> {
 pub fn has_hidden_part(t: disk.Tree, id: u32) -> bool {
     let at = id
     while at != ROOT {
-        let n = t.node(at)
-        if n.hidden() { return true }
-        at = n.parent
+        if t.node(at).hidden() { return true }
+        at = t.parent(at)
     }
     false
 }

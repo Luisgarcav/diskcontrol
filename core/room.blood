@@ -1,0 +1,121 @@
+/// Un tope para la memoria que el kernel dedica al escaneo.
+///
+/// Por cada archivo mirado, el kernel guarda más de 1 KB (su inodo y su nombre) por si alguien lo
+/// vuelve a pedir. Con millones de archivos eso llena la memoria: expulsa los bloques del disco que
+/// el propio escaneo aún necesita, que hay que releer varias veces, y de paso lo que las demás apps
+/// tenían a mano. Con un tope sobre el grupo de control (cgroup) del programa, el kernel recicla lo
+/// ya mirado y deja en paz lo demás. En una carpeta de 8,7 millones de archivos, la mitad de tiempo.
+///
+/// El tope es `memory.high`, que frena pero nunca mata, y se quita al terminar. Todo es de buena
+/// voluntad: donde algo no se pueda hacer, el escaneo sigue como si nada.
+namespace disk
+
+/// Lo que ocupa en el kernel un archivo mirado: `btrfs_inode` y `dentry`.
+priv const FILE_COST: u64 = 1300u64
+/// Cada cuántos archivos se revisa.
+priv const CHECK_EVERY: u64 = 262_144u64
+/// Sitio para lo recién mirado, aparte de la memoria del programa.
+priv const KEEP: u64 = 1_073_741_824u64
+priv const GROUPS_ROOT: str = "/sys/fs/cgroup"
+
+struct Room {
+    /// Archivos a partir de los cuales hay que ponerse el tope. Cero: aún no se ha calculado.
+    priv from: std.sync.Atomic<u64>
+    priv busy: std.sync.Atomic<bool>
+    priv held: std.sync.Atomic<bool>
+}
+
+fn Room.new() -> Room {
+    Room {
+        from: std.sync.Atomic.new(0u64), busy: std.sync.Atomic.new(false), held: std.sync.Atomic.new(false),
+    }
+}
+
+priv fn slurp(path: str) -> str needs { std.sys.Fs } {
+    let raw = std.bytes.Bytes.new()
+    try { std.sys.Fs.read_into(path, mut raw)? } catch { std.sys.IoError { .. } => return "" }
+    raw.into_str_lossy()
+}
+
+/// `std.sys.Fs.write` no sirve aquí: los archivos de cgroup no admiten todo lo que hace al abrir.
+priv fn poke(path: str, text: str) -> bool needs { std.os.Libc } {
+    try {
+        let fd = std.os.open(path, std.os.O_WRONLY | std.os.O_CLOEXEC, 0u32)?
+        defer std.os.close_quiet(move fd)
+        let raw = std.bytes.of_str(text)
+        std.os.write_all(fd, raw)?
+        true
+    } catch { std.os.Errno { .. } => false }
+}
+
+/// El número que sigue a `key` en su línea, como en `/proc/meminfo` o `memory.stat`.
+fn field(text: str, key: str) -> u64 {
+    for l in text.lines() {
+        if l.starts_with(key) {
+            for w in l.split(" ") {
+                if (try { w.parse_u64()? }).ok() is .Some(n) { return n }
+            }
+        }
+    }
+    0u64
+}
+
+/// La carpeta del grupo de control, a partir de `/proc/self/cgroup`. Solo la versión 2.
+fn group_dir(text: str) -> Option<str> {
+    for l in text.lines() {
+        let path = (try { std.text.strip_prefix(l, "0::")? }).ok() ?? ""
+        if path.len() > 1u64 { return .Some("$GROUPS_ROOT$path") }
+    }
+    .None
+}
+
+/// Pide a systemd un grupo para este proceso solo. Hace falta en una terminal, donde el tope
+/// caería también sobre todo lo demás que corre en ella.
+priv fn move_out(pid: u32) needs { std.sys.Process } {
+    let cmd = std.sys.command("busctl")
+    for a in [
+        "--user", "call", "org.freedesktop.systemd1", "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager",
+        "StartTransientUnit", "ssa(sv)a(sa(sv))", "diskcontrol-$pid.scope", "fail", "2",
+        "PIDs", "au", "1", "$pid", "CollectMode", "s", "inactive-or-failed", "0",
+    ] { std.sys.arg(mut cmd, a) }
+    let _ = (try { std.sys.Process.run_status(cmd)? }).ok()
+}
+
+/// Se llama tras cada carpeta, con los archivos vistos antes y después. Casi nunca hace nada.
+fn Room.passed(r: Room, before: u64, now: u64) needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    if before / CHECK_EVERY == now / CHECK_EVERY || r.busy.swap(true, .AcqRel) { return }
+    r.adjust(now)
+    r.busy.store(false, .Release)
+}
+
+priv fn Room.adjust(r: Room, seen: u64) needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let .Some(dir) = group_dir(slurp("/proc/self/cgroup")) else { return }
+    if r.from.load(.Relaxed) == 0u64 {
+        // Lo que quepa de sobra se queda en memoria: así la segunda vez es inmediata.
+        let free = field(slurp("/proc/meminfo"), "MemAvailable:") * 1024u64
+        r.from.store(seen + free / 2u64 / FILE_COST, .Relaxed)
+        // Cuanto antes, para que lo ya mirado se apunte al grupo que tendrá el tope.
+        let pid = std.sys.Process.pid()
+        if slurp("$dir/cgroup.procs").trim() != "$pid" { move_out(pid) }
+        return
+    }
+    if seen < r.from.load(.Relaxed) { return }
+    if !r.held.load(.Relaxed) {
+        if slurp("$dir/cgroup.procs").trim() != "${std.sys.Process.pid()}" { return }
+        // Con un tope puesto por otro no se toca nada.
+        if slurp("$dir/memory.high").trim() != "max" || slurp("$dir/memory.swap.max").trim() != "max" { return }
+        let _ = poke("$dir/memory.swap.max", "0")
+        r.held.store(true, .Relaxed)
+    }
+    let own = field(slurp("$dir/memory.stat"), "anon ")
+    let _ = poke("$dir/memory.high", "${own + KEEP}")
+}
+
+/// Quita el tope, si se puso.
+fn Room.release(r: Room) needs { std.os.Libc, std.sys.Fs } {
+    if !r.held.load(.Acquire) { return }
+    if group_dir(slurp("/proc/self/cgroup")) is .Some(dir) {
+        let _ = poke("$dir/memory.high", "max")
+        let _ = poke("$dir/memory.swap.max", "max")
+    }
+}

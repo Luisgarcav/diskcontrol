@@ -1,0 +1,28 @@
+namespace disk
+
+test "el número de una línea del kernel" {
+    let info = "MemTotal:       15626000 kB\nMemAvailable:    5673216 kB\n"
+    assert field(info, "MemAvailable:") == 5_673_216u64
+    assert field(info, "NoEsta:") == 0u64
+    // `anon` no es `anon_thp`.
+    assert field("anon_thp 7\nanon 4096\nfile 12\n", "anon ") == 4096u64
+}
+
+test "la carpeta del grupo de control" {
+    assert group_dir("0::/user.slice/app.slice/uno.scope\n") is .Some(d) && d == "/sys/fs/cgroup/user.slice/app.slice/uno.scope"
+    // En la raíz no hay tope que poner, y la versión 1 no lo tiene.
+    assert group_dir("0::/\n") is .None
+    assert group_dir("12:memory:/user.slice\n1:name=systemd:/user.slice\n") is .None
+    assert group_dir("") is .None
+}
+
+test "el tope espera a que haga falta" {
+    provide { std.os.Libc, std.sys.Host } {
+        let r = Room.new()
+        r.passed(0u64, CHECK_EVERY - 1u64)
+        assert r.from.load(.Relaxed) == 0u64 && !r.held.load(.Relaxed)
+        // Sin tope puesto, soltarlo no toca nada.
+        r.release()
+        assert !r.held.load(.Relaxed)
+    }
+}

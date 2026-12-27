@@ -104,18 +104,16 @@ fn App.dim_of(a: App, id: u32) -> u32 {
 }
 
 fn App.ink_of(a: App, id: u32) -> u32 {
-    let n = a.tree.node(id)
-    if a.look == .Age { age_ink(disk.Age.of(n.mtime, a.now)) } else { kind_ink(n.kind()) }
+    if a.look == .Age { age_ink(disk.Age.of(a.tree.node(id).mtime, a.now)) } else { kind_ink(a.tree.kind(id)) }
 }
 
 /// ¿Se imprime `id` rayado? Solo cuenta la pieza más externa: las de dentro heredan.
 priv fn App.spare(a: App, id: u32) -> bool {
     let at = id
     loop {
-        let n = a.tree.node(at)
-        if n.reclaim() is .Some(_) { return true }
+        if a.tree.reclaim(at) is .Some(_) { return true }
         if at == a.at || at == disk.ROOT { return false }
-        at = n.parent
+        at = a.tree.parent(at)
     }
 }
 

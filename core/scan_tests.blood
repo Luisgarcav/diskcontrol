@@ -23,7 +23,7 @@ priv fn sh(script: str) -> str needs { std.sys.Process } fails { std.sys.IoError
     out.stdout.trim()
 }
 
-priv fn scanned(root: str, count_hidden: bool) -> disk.Tree needs { std.os.Libc, std.sys.Fs, std.tasks.Tasks } {
+priv fn scanned(root: str, count_hidden: bool) -> disk.Tree needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.tasks.Tasks, disk.VfsSys } {
     let p = Progress.new()
     match move scan(root, p, count_hidden) {
         .Done { tree, .. } => tree
@@ -32,7 +32,7 @@ priv fn scanned(root: str, count_hidden: bool) -> disk.Tree needs { std.os.Libc,
 }
 
 test "el total coincide con du, enlaces duros incluidos" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, disk.VfsSys } {
         let dir = test_dir("du")?
         std.sys.Fs.make_dir_all("$dir/a/b/c")?
         put("$dir/a/uno", 100_000u64)?
@@ -46,7 +46,7 @@ test "el total coincide con du, enlaces duros incluidos" {
         // Tres nombres, un solo archivo: se cuenta una vez pero los tres están en el árbol.
         assert t.node(ROOT).apparent >= 145_001u64 && t.node(ROOT).apparent < 146_000u64
         let linked = 0u64
-        for n in t.nodes { if n.has(F_LINK) { linked += 1u64 } }
+        for id in t.ids() { if t.node(id).has(F_LINK) { linked += 1u64 } }
         assert linked == 2u64
         // Los enlaces simbólicos ni se siguen ni crean carpetas.
         assert t.dirs.len() == 4u64
@@ -54,7 +54,7 @@ test "el total coincide con du, enlaces duros incluidos" {
 }
 
 test "lo oculto se puede dejar fuera sin volver a escanear" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, disk.VfsSys } {
         let dir = test_dir("oculto")?
         std.sys.Fs.make_dir_all("$dir/.cache/x")?
         put("$dir/.cache/x/grande", 300_000u64)?
@@ -72,13 +72,12 @@ test "lo oculto se puede dejar fuera sin volver a escanear" {
 }
 
 test "rutas de ida y vuelta, con nombres que no son UTF-8" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, disk.VfsSys } {
         let dir = test_dir("rutas")?
         let _ = sh("mkdir -p '$dir/con espacio/ñandú' && touch '$dir/con espacio/ñandú/f' && touch \"$dir/$$(printf 'mal\\377o')\"")?
         let t = scanned(dir, true)
         assert t.node(ROOT).files == 2u32
-        for i in 0..t.nodes.len() {
-            let id = i.to_u32()
+        for id in t.ids() {
             let path = t.path_bytes(id)
             let back = t.find_path(path.view_of())
             assert back is .Some(found) && found == id
@@ -89,7 +88,7 @@ test "rutas de ida y vuelta, con nombres que no son UTF-8" {
 }
 
 test "una carpeta sin permiso cuenta como error y no detiene el escaneo" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, disk.VfsSys } {
         let dir = test_dir("permiso")?
         let _ = sh("mkdir -p $dir/cerrada; chmod 755 $dir/cerrada; mkdir -p $dir/cerrada/dentro; chmod 000 $dir/cerrada")?
         put("$dir/abierto", 20_000u64)?
@@ -103,10 +102,32 @@ test "una carpeta sin permiso cuenta como error y no detiene el escaneo" {
 }
 
 test "raíz que no existe y escaneo cancelado" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, disk.VfsSys } {
         let p = Progress.new()
         assert scan("/no/existe", p, true) is .Failed { .. }
         p.cancel.store(true, .Release)
         assert scan("/usr/share", p, true) is .Cancelled
+    }
+}
+
+test "carpetas que no caben en un tramo" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, disk.VfsSys } {
+        // `enorme` pasa de un tramo entero; las otras obligan a partir uno a medias.
+        let dir = test_dir("tramos")?
+        let _ = sh("mkdir -p $dir/enorme/dentro $dir/media1 $dir/media2 && cd $dir && [ -e media2/f-39999 ] || { (cd enorme && seq -f 'e-%.0f' 0 69999 | xargs touch); for d in media1 media2; do (cd $$d && seq -f 'f-%.0f' 0 39999 | xargs touch); done; }")?
+        put("$dir/enorme/dentro/fin", 5_000u64)?
+        let t = scanned(dir, true)
+        assert t.node(ROOT).files == 150_001u32
+        assert t.node(ROOT).apparent == 5_000u64
+        let ids = t.ids()
+        assert ids.len() == 150_001u64 + 5u64
+        for name in ["$dir/enorme/e-0", "$dir/enorme/e-69999", "$dir/enorme/dentro/fin", "$dir/media1/f-39999", "$dir/media2/f-0"] {
+            let bytes: [u8] = name
+            assert t.find_path(bytes) is .Some(id) && t.path(id) == name
+        }
+        // Cada hijo sabe quién es su madre, esté en el tramo que esté.
+        for row in t.dirs { for c in row.first..row.first + row.count { assert t.parent(c) == row.node } }
+        let f = filter(t, "E-6999")
+        assert f.count == 11u64
     }
 }

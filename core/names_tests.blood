@@ -1,0 +1,52 @@
+namespace disk
+
+priv fn trip(s: disk.Speller, name: [u8]) -> u64 {
+    let out = std.bytes.Bytes.new()
+    out.push_str("previo")
+    let plain = s.pack(name, mut out)
+    let back = Spelled.new()
+    s.unpack(out.view_range(6u64, out.len()), plain, false, mut back)
+    assert std.bytes.eq(back.view_of(), name)
+    out.len() - 6u64
+}
+
+test "un nombre comprimido vuelve igual y nunca ocupa más" {
+    let s = Speller.new()
+    for name in ["index.js", "a", "Ñandú con espacio.txt", "%%%", ".gitignore", "node_modules", "LICENSE", "x86_64-unknown-linux-gnu"] {
+        let bytes: [u8] = name
+        assert trip(s, bytes) <= bytes.len
+    }
+    let common: [u8] = b"index.js"
+    assert trip(s, common) == 1u64
+    // Bytes que no son UTF-8, y el nombre más largo que admite Linux.
+    let rare: [u8] = b"mal\xffo\xfe"
+    assert trip(s, rare) == rare.len
+    let long: Vec<u8> = []
+    for i in 0..255u64 { long.push((1u64 + i).to_u8()) }
+    assert trip(s, long.view_of()) == 255u64
+}
+
+test "las ristras hexadecimales van a dos letras por byte" {
+    let s = Speller.new()
+    let sha: [u8] = b"da39a3ee5e6b4b0d3255bfef95601890afd80709"
+    assert trip(s, sha) == 22u64
+    let odd: [u8] = b"da39a3ee5e6b4b0d3255bfef95601890afd80709a-exec"
+    assert trip(s, odd) < 30u64
+    // Mayúsculas y ristras cortas no son hexadecimal: volverían cambiadas.
+    let upper: [u8] = b"DA39A3EE5E6B4B0D"
+    let _ = trip(s, upper)
+    let long: Vec<u8> = []
+    for i in 0..255u64 { long.push('a') }
+    let _ = trip(s, long.view_of())
+}
+
+test "en minúsculas para buscar" {
+    let s = Speller.new()
+    let name: [u8] = b"README.Md-ABC\xc3\x91"
+    let out = std.bytes.Bytes.new()
+    let plain = s.pack(name, mut out)
+    let back = Spelled.new()
+    s.unpack(out.view_of(), plain, true, mut back)
+    let want: [u8] = b"readme.md-abc\xc3\x91"
+    assert std.bytes.eq(back.view_of(), want)
+}

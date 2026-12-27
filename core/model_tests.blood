@@ -3,28 +3,28 @@ namespace disk
 /// Un nodo de prueba: su madre, su nombre y lo que ocupa si es archivo (0 = carpeta).
 priv struct Seed { parent: u32, name: str, size: u64 }
 
-/// Arma un árbol a mano. Los hijos de una misma madre deben ir seguidos.
+/// Arma un árbol a mano; el identificador de cada nodo es su puesto en la lista, desde uno. Los
+/// hijos de una misma madre deben ir seguidos.
 priv fn grow(seeds: Vec<Seed>) -> disk.Tree {
     let t = Tree.empty("/raiz")
-    t.dirs.clear()
-    for s in seeds {
-        let bytes: [u8] = s.name
-        let is_dir = s.size == 0u64
-        t.nodes.push(Node {
-            disk: s.size, apparent: s.size, mtime: 1i64, files: if is_dir { 0u32 } else { 1u32 }, name_off: t.names.len().to_u32(),
-            parent: s.parent, first: 0u32, count: 0u32, name_len: bytes.len.to_u16(),
-            flags: (if is_dir { F_DIR } else { 0u8 }) | (if bytes[0] == '.' { F_HIDDEN } else { 0u8 }),
-        })
-        t.names.push_bytes(bytes)
+    let last = std.u32.MAX
+    for i in 0..seeds.len() {
+        let name: [u8] = seeds[i].name
+        t.chunks[0].add(t.speller, name, Facts { dir: seeds[i].size == 0u64, disk: seeds[i].size, size: seeds[i].size, mtime: 1i64 })
+        if seeds[i].parent != last {
+            last = seeds[i].parent
+            t.chunks[0].own(i + 1u64, last)
+        }
+        if seeds[i].size == 0u64 {
+            t.chunks[0].set_row(i + 1u64, t.dirs.len().to_u32())
+            t.dirs.push(DirRow { node: i.to_u32() + 1u32 })
+        }
     }
-    for i in 1..t.nodes.len() {
-        let mother = t.nodes[i].parent.to_u64()
-        let m = t.nodes[mother]
-        if m.count == 0u32 { m.first = i.to_u32() }
-        m.count += 1u32
-        t.nodes[mother] = m
+    for i in 0..seeds.len() {
+        let row = (t.row_of(seeds[i].parent) ?? 0u32).to_u64()
+        let d = t.dirs[row]
+        t.dirs[row] = DirRow { first: if d.count == 0u32 { i.to_u32() + 1u32 } else { d.first }, count: d.count + 1u32, ..d }
     }
-    for i in 0..t.nodes.len() { if t.nodes[i].is_dir() { t.dirs.push(DirRow { node: i.to_u32(), own_disk: 0u64, own_mtime: 0i64 }) } }
     t.total_up(true)
     t
 }
@@ -50,14 +50,14 @@ priv fn sample() -> disk.Tree {
 test "target solo es recuperable junto a su Cargo.toml" {
     let t = sample()
     classify(mut t)
-    assert t.node(3u32).reclaim() == .Some(.BuildOutput)
-    assert t.node(6u32).reclaim() is .None
+    assert t.reclaim(3u32) == .Some(.BuildOutput)
+    assert t.reclaim(6u32) is .None
     // Lo de dentro hereda el motivo, no toma el suyo.
-    assert t.node(7u32).reclaim() == .Some(.BuildOutput)
-    assert t.node(10u32).reclaim() == .Some(.BuildOutput)
+    assert t.reclaim(7u32) == .Some(.BuildOutput)
+    assert t.reclaim(10u32) == .Some(.BuildOutput)
     // El tipo de primer nivel sale de su hijo reconocible.
-    assert t.node(1u32).kind() == .Code
-    assert t.node(2u32).kind() == .Other
+    assert t.kind(1u32) == .Code
+    assert t.kind(2u32) == .Other
 }
 
 test "una caché dentro no convierte a la carpeta en caché" {
@@ -68,8 +68,8 @@ test "una caché dentro no convierte a la carpeta en caché" {
         Seed { parent: 2u32, name: "a.pyc", size: MIB },
     ])
     classify(mut t)
-    assert t.node(1u32).kind() == .Other && t.node(3u32).kind() == .Other
-    assert t.node(2u32).kind() == .Cache && t.node(4u32).kind() == .Cache
+    assert t.kind(1u32) == .Other && t.kind(3u32) == .Other
+    assert t.kind(2u32) == .Cache && t.kind(4u32) == .Cache
 }
 
 test "las sugerencias no repiten una carpeta dentro de otra" {
@@ -83,9 +83,9 @@ test "las sugerencias no repiten una carpeta dentro de otra" {
 test "clase empaquetada de ida y vuelta" {
     for k in 0..9u8 {
         assert Kind.from_code(k).code() == k
-        let n = Node { disk: 0u64, apparent: 0u64, mtime: 0i64, files: 0u32, name_off: 0u32, parent: 0u32, first: 0u32, count: 0u32, name_len: 0u16, flags: 0u8, class: pack(Kind.from_code(k), .Some(Reclaim.from_code(k))) }
-        assert n.kind().code() == k
-        assert n.reclaim() is .Some(r) && r.code() == k
+        let class = pack(Kind.from_code(k), .Some(Reclaim.from_code(k)))
+        assert kind_in(class).code() == k
+        assert reclaim_in(class) is .Some(r) && r.code() == k
     }
 }
 
@@ -143,11 +143,11 @@ test "cada pieza queda dentro de su carpeta y el clic da con la más profunda" {
     let tiles = layout(t, ROOT, area, .Disk, LayoutOptions {})
     assert tiles.len() > 4u64
     let parents: Vec<Option<u64>> = []
-    for i in 0..t.nodes.len() { parents.push(.None) }
+    for _ in t.ids() { parents.push(.None) }
     for i in 0..tiles.len() {
         let x = tiles[i]
         if x.kind == .Dir { parents[x.node.to_u64()] = .Some(i) }
-        let up = t.node(x.node).parent
+        let up = t.parent(x.node)
         if up == ROOT { continue }
         let .Some(pi) = parents[up.to_u64()] else { assert false; return }
         let p = tiles[pi]

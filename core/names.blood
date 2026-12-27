@@ -1,0 +1,192 @@
+/// Nombres de archivo comprimidos, cada uno por su cuenta para poder leerlo sin los demás.
+///
+/// Un byte es un trozo frecuente (`PIECES`), así que «index.js» ocupa uno. Dos valores se salen de
+/// la tabla: `HEX` abre una ristra hexadecimal, a dos letras por byte, y `PLAIN` una letra suelta.
+/// La tabla se entrenó con nombres de paquetes; cambiarla invalida los escaneos guardados.
+namespace disk
+
+priv const PIECES: [str; 254] = [
+    "-symboli", ".d.ts.ma", ".mjs.map", "Cargo.to", "LICENSE-", "age.json", "d.ts.map", "index.d.", "index.js",
+    "tests.rs", ".js.map", ".ko.zst", "LICENSE", "README", "js.map", "mod.rs", "s.d.ts", ".d.ts", ".html",
+    "Http.", "IconB", "IconC", "ation", "c.svg", "d.mts", "types", ".map", ".mjs", ".svg", "Icon", "argo",
+    "d.ts", "form", "s.js", "tion", "type", "ules", ".gz", ".js", ".md", ".rs", "Con", "age", "and", "ata",
+    "ate", "ble", "com", "con", "der", "ent", "fig", "ind", "ing", "lib", "lin", "mat", "rea", "svg", "ter",
+    "tex", "ver", "-a", "-b", "-c", "-d", "-m", "-o", "-p", "-r", "-s", ".c", ".h", ".p", "1.", "Co", "Re",
+    "_p", "ab", "ac", "ad", "al", "am", "an", "ap", "ar", "as", "at", "ba", "be", "bo", "ca", "ce", "ch", "ck",
+    "co", "cr", "d-", "d.", "da", "de", "di", "do", "ds", "e-", "e.", "ea", "el", "em", "en", "er", "es", "et",
+    "ex", "fi", "ge", "ha", "he", "ho", "ic", "id", "il", "im", "in", "it", "js", "ke", "la", "le", "li", "lo",
+    "ma", "me", "ml", "mo", "mp", "na", "nd", "ne", "ng", "no", "nt", "od", "on", "oo", "op", "or", "ot", "ow",
+    "pa", "pe", "pl", "po", "pp", "pt", "ra", "rc", "re", "ri", "ro", "rs", "s-", "s.", "sc", "se", "sh", "ss",
+    "st", "t-", "t.", "ta", "te", "th", "ti", "to", "tr", "ts", "un", "ur", "us", "ut", "ve", "vi", "y-", "y.",
+    " ", "+", ",", "-", ".", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "@", "A", "B", "C", "D", "E",
+    "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z",
+    "_", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t",
+    "u", "v", "w", "x", "y", "z",
+]
+priv const HEX: u8 = 254u8
+priv const PLAIN: u8 = 255u8
+/// Una ristra más corta sale mejor con la tabla.
+priv const HEX_MIN: u64 = 8u64
+priv const DIGITS: [u8; 16] = b"0123456789abcdef"
+
+/// Un trozo de dos letras o más, listo para compararlo de un golpe con las ocho siguientes.
+@derive(Copy)
+priv struct Try { mask: u64, word: u64, size: u8, code: u8, last: bool }
+
+/// La tabla preparada para escribir y leer nombres.
+pub struct Speller {
+    /// Cada trozo en una palabra, con su primera letra en el byte bajo.
+    priv words: Vec<u64> = []
+    /// Lo mismo en minúsculas, para buscar.
+    priv lower: Vec<u64> = []
+    priv sizes: Vec<u8> = []
+    /// Por las dos primeras letras: dónde empiezan sus trozos en `tries`, más uno.
+    priv pairs: Vec<u8> = []
+    priv tries: Vec<Try> = []
+    priv ones: Vec<u8> = []
+}
+
+@inline priv fn lower_byte(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32u8 } else { b } }
+@inline priv fn is_digit(b: u8) -> bool { (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') }
+@inline priv fn digit(b: u8) -> u8 { if b <= '9' { b - '0' } else { b - 'a' + 10u8 } }
+
+pub fn Speller.new() -> disk.Speller {
+    let s = Speller {}
+    s.pairs.resize_u8(65536u64, 0u8)
+    s.ones.resize_u8(256u64, PLAIN)
+    for i in 0..PIECES.len {
+        let piece: [u8] = PIECES[i]
+        let word: u64 = 0
+        let low: u64 = 0
+        for k in 0..piece.len {
+            word = word | (piece[k].to_u64() << (k * 8u64))
+            low = low | (lower_byte(piece[k]).to_u64() << (k * 8u64))
+        }
+        s.words.push(word)
+        s.lower.push(low)
+        s.sizes.push(piece.len.to_u8())
+        if piece.len == 1u64 { s.ones[piece[0].to_u64()] = i.to_u8() }
+    }
+    // La tabla va de más a menos largo, y así debe probarse cada pareja.
+    for i in 0..PIECES.len {
+        if s.sizes[i] < 2u8 { break }
+        let pair = s.words[i] & 0xffffu64
+        if s.pairs[pair] != 0u8 { continue }
+        s.pairs[pair] = (s.tries.len() + 1u64).to_u8()
+        for k in i..PIECES.len {
+            let size = s.sizes[k]
+            if size < 2u8 { break }
+            if (s.words[k] & 0xffffu64) != pair { continue }
+            let mask = if size == 8u8 { std.u64.MAX } else { (1u64 << (size.to_u64() * 8u64)) - 1u64 }
+            s.tries.push(Try { mask, word: s.words[k], size, code: k.to_u8(), last: false })
+        }
+        let end = s.tries.len() - 1u64
+        s.tries[end] = Try { last: true, ..s.tries[end] }
+    }
+    s
+}
+
+/// Las ocho letras desde `at`, con ceros a partir de `end`.
+@inline
+priv fn eight(src: [u8], at: u64, end: u64) -> u64 {
+    if at + 8u64 <= end { return std.bytes.load_u64_le(src, at) }
+    let word: u64 = 0
+    let shift: u64 = 0
+    for i in at..end {
+        word = word | (src[i].to_u64() << shift)
+        shift += 8u64
+    }
+    word
+}
+
+/// Añade `name` a `out`. `true` si no ganaba nada y va tal cual. Nunca ocupa más que el original.
+pub fn Speller.pack(s: disk.Speller, name: [u8], mut out: std.bytes.Bytes) -> bool {
+    let start = out.len()
+    let at: u64 = 0
+    // Hasta aquí ya se sabe que no empieza ninguna ristra hexadecimal.
+    let looked: u64 = 0
+    while at < name.len {
+        if at >= looked && is_digit(name[at]) {
+            let end = at + 1u64
+            while end < name.len && is_digit(name[end]) { end += 1u64 }
+            let run = (end - at) & 0xfeu64
+            if run >= HEX_MIN {
+                out.push_byte(HEX)
+                out.push_byte((run / 2u64).to_u8())
+                let k = at
+                while k < at + run {
+                    out.push_byte((digit(name[k]) << 4u8) | digit(name[k + 1u64]))
+                    k += 2u64
+                }
+                at += run
+                continue
+            }
+            looked = end
+        }
+        let word = eight(name, at, name.len)
+        let code = PLAIN
+        let size: u64 = 1
+        let t = s.pairs[word & 0xffffu64].to_u64()
+        if t != 0u64 {
+            loop {
+                let x = s.tries[t - 1u64]
+                if (word & x.mask) == x.word {
+                    code = x.code
+                    size = x.size.to_u64()
+                    break
+                }
+                if x.last { break }
+                t += 1u64
+            }
+        }
+        if code == PLAIN { code = s.ones[name[at].to_u64()] }
+        out.push_byte(code)
+        if code == PLAIN { out.push_byte(name[at]) }
+        at += size
+    }
+    if out.len() - start < name.len { return false }
+    out.truncate(start)
+    out.push_bytes(name)
+    true
+}
+
+/// Sitio para leer nombres, reutilizable. Un byte comprimido da ocho letras como mucho.
+pub struct Spelled { priv data: std.bytes.Bytes, priv len: u64 = 0u64 }
+
+pub fn Spelled.new() -> disk.Spelled { Spelled { data: std.bytes.Bytes.zeroed(255u64 * 8u64 + 8u64) } }
+@inline pub fn Spelled.view_of(s: disk.Spelled) -> [u8] { s.data.view_range(0u64, s.len) }
+
+/// Lee en `out` lo que escribió `pack`; con `low`, en minúsculas.
+pub fn Speller.unpack(s: disk.Speller, code: [u8], plain: bool, low: bool, mut out: disk.Spelled) {
+    out.len = 0u64
+    if plain {
+        for b in code {
+            out.data.set(out.len, if low { lower_byte(b) } else { b })
+            out.len += 1u64
+        }
+        return
+    }
+    let at: u64 = 0
+    while at < code.len {
+        let c = code[at]
+        at += 1u64
+        if c < HEX {
+            out.data.put_u64_le(out.len, if low { s.lower[c.to_u64()] } else { s.words[c.to_u64()] })
+            out.len += s.sizes[c.to_u64()].to_u64()
+        } else if at >= code.len {
+            return
+        } else if c == PLAIN {
+            out.data.set(out.len, if low { lower_byte(code[at]) } else { code[at] })
+            out.len += 1u64
+            at += 1u64
+        } else {
+            let end = std.num.min(at + 1u64 + code[at].to_u64(), code.len)
+            for i in at + 1u64..end {
+                out.data.set(out.len, DIGITS[(code[i] >> 4u8).to_u64()])
+                out.data.set(out.len + 1u64, DIGITS[(code[i] & 15u8).to_u64()])
+                out.len += 2u64
+            }
+            at = end
+        }
+    }
+}

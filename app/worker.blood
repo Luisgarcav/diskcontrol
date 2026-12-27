@@ -10,7 +10,7 @@ fn stamp_now() -> str needs { std.sys.Clock } {
 
 /// Escanea y clasifica. También lo usa la captura sin ventana, antes de dibujar nada.
 fn survey(root: str, hidden: bool, p: disk.Progress) -> Report
-    needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, disk.VfsSys }
+    needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks, disk.VfsSys }
 {
     match move disk.scan(root, p, hidden) {
         .Done { tree, notes } => {

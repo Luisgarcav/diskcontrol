@@ -8,6 +8,9 @@ priv const SCAN_FLAGS: i32 = std.os.AT_SYMLINK_NOFOLLOW | std.os.AT_STATX_DONT_S
 /// Mensajes de error que se guardan; el resto solo se cuenta.
 priv const MAX_NOTES: u64 = 50u64
 
+/// Hilos por núcleo. En frío casi todos esperan al disco, que atiende muchas lecturas a la vez.
+priv const PER_CORE: u64 = 2u64
+
 /// Contadores que la interfaz lee mientras el escaneo sigue.
 pub struct Progress {
     pub files: std.sync.Atomic<u64>
@@ -39,22 +42,36 @@ pub fn Progress.counts(p: disk.Progress) -> disk.Counts {
     Counts { files: p.files.load(.Relaxed), dirs: p.dirs.load(.Relaxed), bytes: p.bytes.load(.Relaxed), errors: p.errors.load(.Relaxed) }
 }
 
-priv struct Job { ticket: u32, dev: u64, path: std.bytes.Bytes }
+/// Una carpeta por leer. `node` es su identificador, que ya no cambia.
+priv struct Job { node: u32, depth: u16, dev: u64, path: std.bytes.Bytes }
 
-/// Los hijos de una carpeta dentro de la parte de un hilo.
+/// Una carpeta leída.
 @derive(Copy)
-priv struct Block { ticket: u32, first: u32, count: u32, own_disk: u64, own_mtime: i64, failed: bool }
+priv struct Row { node: u32, first: u32, count: u32, depth: u16, own: u16, failed: bool }
 
-/// Un archivo con más de un enlace duro. `key` elige cuál de sus nombres lo cuenta.
+/// Un archivo con más de un enlace duro. `id` resume dispositivo e inodo; `key`, su ruta, elige
+/// cuál de sus nombres lo cuenta.
 @derive(Copy)
-priv struct Linked { dev: u64, ino: u64, key: u64, node: u64 }
+priv struct Twin { id: u64, key: u32, node: u32 }
+
+/// Los enlaces duros se reparten por su `id` para resolverlos por grupos.
+priv const GROUPS: u64 = 16u64
+/// Todavía sin número de tramo.
+priv const NO_CHUNK: u32 = 0xffff_ffffu32
+
+/// Un tramo terminado y el número que le tocó.
+priv struct Filled { no: u32, chunk: disk.Chunk }
 
 /// Lo que junta un hilo; `build` une las partes.
 priv struct Part {
-    nodes: Vec<disk.Node> = []
-    names: std.bytes.Bytes
-    blocks: Vec<Block> = []
-    links: Vec<Linked> = []
+    done: Vec<Filled> = []
+    chunk: disk.Chunk
+    /// Número de `chunk`. Se pide al terminar su primera carpeta.
+    no: u32 = NO_CHUNK
+    rows: Vec<Vec<Row>> = []
+    twins: Vec<Vec<Twin>> = []
+    /// Los de la carpeta que se está leyendo, con `node` relativo a su primer hijo.
+    fresh_twins: Vec<Twin> = []
     notes: Vec<str> = []
 }
 
@@ -63,6 +80,13 @@ pub enum ScanEnd {
     Cancelled,
     /// La raíz no se pudo abrir.
     Failed { why: str },
+}
+
+/// Mezcla dispositivo e inodo sin que dos subvolúmenes, que repiten inodos, coincidan.
+priv fn file_id(dev: u64, ino: u64) -> u64 {
+    let h = (ino ^ (dev.wrapping_mul(0x9e37_79b9_7f4a_7c15u64))).wrapping_mul(0xbf58_476d_1ce4_e5b9u64)
+    let g = (h ^ (h >> 29u64)).wrapping_mul(0x94d0_49bb_1331_11ebu64)
+    g ^ (g >> 32u64)
 }
 
 priv fn hash_bytes(seed: u64, b: [u8]) -> u64 {
@@ -95,29 +119,39 @@ priv fn in_snapshots(path: [u8]) -> bool {
 
 priv struct Shared {
     queue: std.sync.Channel<Job>
+    speller: disk.Speller
+    allowed: Vec<str>
     /// Trabajos sin terminar. Al llegar a cero se cierra la cola y todos los hilos salen.
     pending: std.sync.Atomic<u64>
-    tickets: std.sync.Atomic<u32>
+    /// Números de tramo repartidos. El cero es de la raíz.
+    chunks: std.sync.Atomic<u32>
+    room: Room
 }
 
-priv fn read_dir(
-    job: view Job, p: disk.Progress, tickets: std.sync.Atomic<u32>, allowed: Vec<str>,
-    mut buf: std.bytes.Bytes, mut part: Part, mut out: Vec<Job>,
-) needs { std.os.Libc } {
-    let first = part.nodes.len()
+/// Filas que caben en cada bloque de `Part.rows`.
+priv const ROWS: u64 = 2048u64
+
+/// Lee una carpeta y deja sus hijos seguidos en el tramo del hilo.
+priv fn read_dir(job: view Job, p: disk.Progress, sh: Shared, mut buf: std.bytes.Bytes, mut part: Part, mut out: Vec<Job>)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Process }
+{
     let path = job.path.view_of()
-    let block = Block { ticket: job.ticket, first: first.to_u32(), count: 0u32, own_disk: 0u64, own_mtime: 0i64, failed: false }
+    let row = Row { node: job.node, first: 0u32, count: 0u32, depth: job.depth, own: 0u16, failed: false }
     let stx = std.os.zero_statx()
-    let files: u64 = 0
+    let count: u64 = 0
+    let dirs: u64 = 0
     let bytes: u64 = 0
     let path_key = hash_bytes(0u64, path)
+    // Dónde empiezan sus hijos dentro del tramo, y los tramos que llenó ella sola.
+    let at = part.chunk.len()
+    let run: Vec<Chunk> = []
     try {
         let dir = std.os.DirFd.open_path_bytes(path, false)?
         defer std.os.DirFd.close_quiet(move dir)
         dir.statx_self(std.os.STATX_LITE_MTIME, mut stx)?
-        block.own_disk = stx.blocks.saturating_mul(512u64)
-        block.own_mtime = stx.mtime_sec
-        bytes += block.own_disk
+        let own = stx.blocks.saturating_mul(512u64)
+        row.own = pack_own(own)
+        bytes += own
         let cur = std.os.DirCursor.new()
         while cur.next(dir, mut buf, DENT_BYTES)? is .Some(d) {
             let code: i32 = try {
@@ -133,50 +167,78 @@ priv fn read_dir(
                 }
                 continue
             }
-            let is_dir = (stx.mode & 0xF000u16) == 0x4000u16
-            let flags = (if is_dir { F_DIR } else { 0u8 }) | (if name[0] == '.' { F_HIDDEN } else { 0u8 })
-            let node = Node {
-                disk: stx.blocks.saturating_mul(512u64), apparent: if is_dir { 0u64 } else { stx.size }, mtime: stx.mtime_sec,
-                files: if is_dir { 0u32 } else { 1u32 }, name_off: part.names.len().to_u32(), parent: 0u32,
-                first: 0u32, count: 0u32, name_len: name.len.to_u16(), flags,
+            if part.chunk.len() == SPAN {
+                // No cabe: lo que lleva pasa a un tramo nuevo, o este se queda entero para ella.
+                if at > 0u64 {
+                    let tail = part.chunk.split_off(at)
+                    seal(mut part, move tail)
+                    at = 0u64
+                } else { run.push(std.mem.replace(mut part.chunk, Chunk.roomy())) }
             }
-            part.names.push_bytes(name)
+            let is_dir = (stx.mode & 0xF000u16) == 0x4000u16
+            let held = stx.blocks.saturating_mul(512u64)
+            part.chunk.add(sh.speller, name, Facts { dir: is_dir, disk: held, size: stx.size, mtime: stx.mtime_sec })
             if is_dir {
                 let full = child_path(path, name)
                 let dev = stx.dev()
                 let mounted = (stx.attributes & ATTR_MOUNT_ROOT) != 0u64
                 let enter = if mounted {
                     let shown = std.text.from_utf8_lossy(full.view_of())
-                    allowed.contains(shown)
+                    sh.allowed.contains(shown)
                 } else { dev == job.dev || !in_snapshots(full.view_of()) }
-                if enter {
-                    let t = tickets.fetch_add(1u32, .Relaxed)
-                    node.first = t
-                    out.push(Job { ticket: t, dev, path: full })
-                } else {
-                    node.flags = node.flags | F_OTHER_FS
-                    node.disk = 0u64
+                if enter { out.push(Job { node: count.to_u32(), depth: job.depth + 1u16, dev, path: full }) }
+                else {
+                    let last = part.chunk.len() - 1u64
+                    part.chunk.set_flag(last, F_OTHER_FS)
                 }
+                dirs += 1u64
             } else {
-                files += 1u64
-                bytes += node.disk
+                bytes += held
                 if stx.nlink > 1u32 {
-                    part.links.push(Linked { dev: stx.dev(), ino: stx.ino, key: hash_bytes(path_key, name), node: part.nodes.len() })
+                    part.fresh_twins.push(Twin { id: file_id(stx.dev(), stx.ino), key: hash_bytes(path_key, name).to_u32(), node: count.to_u32() })
                 }
             }
-            part.nodes.push(node)
+            count += 1u64
         }
     } catch {
         std.os.Errno { code } => {
-            block.failed = true
+            row.failed = true
             note(mut part, p, path, code)
         },
     }
-    block.count = (part.nodes.len() - first).to_u32()
-    part.blocks.push(block)
-    let _ = p.files.fetch_add(files, .Relaxed)
+    if count > 0u64 {
+        let own_run = run.len().to_u32()
+        if part.no == NO_CHUNK || own_run > 0u32 { part.no = sh.chunks.fetch_add(own_run + 1u32, .Relaxed) + own_run }
+        let first = ((part.no - own_run) << 16u32) | at.to_u32()
+        let k = part.no - own_run
+        for c in move run {
+            let full = c
+            full.own(0u64, job.node)
+            part.done.push(Filled { no: k, chunk: move full })
+            k += 1u32
+        }
+        part.chunk.own(at, job.node)
+        row.first = first
+        row.count = count.to_u32()
+        for i in 0..out.len() { out[i].node += first }
+        for t in part.fresh_twins { part.twins[t.id >> 60u64].push(Twin { node: t.node + first, ..t }) }
+        part.fresh_twins.clear()
+    }
+    if part.rows.len() == 0u64 || part.rows[part.rows.len() - 1u64].len() == ROWS { part.rows.push(Vec.with_capacity(ROWS)) }
+    let last = part.rows.len() - 1u64
+    part.rows[last].push(row)
     let _ = p.dirs.fetch_add(1u64, .Relaxed)
     let _ = p.bytes.fetch_add(bytes, .Relaxed)
+    let files = count - dirs
+    let before = p.files.fetch_add(files, .Relaxed)
+    sh.room.passed(before, before + files)
+}
+
+/// Guarda el tramo en curso, si tiene algo, y sigue en `next`.
+priv fn seal(mut part: Part, move next: disk.Chunk) {
+    let full = std.mem.replace(mut part.chunk, move next)
+    if part.no != NO_CHUNK { part.done.push(Filled { no: part.no, chunk: move full }) }
+    part.no = NO_CHUNK
 }
 
 priv fn child_path(dir: [u8], name: [u8]) -> std.bytes.Bytes {
@@ -189,8 +251,10 @@ priv fn child_path(dir: [u8], name: [u8]) -> std.bytes.Bytes {
 
 /// Un hilo: vacía su pila, y cuando la cola común está vacía le deja las carpetas más altas, que
 /// suelen ser las que más trabajo esconden.
-priv fn work(sh: Shared, p: disk.Progress, allowed: Vec<str>) -> Part needs { std.os.Libc } {
-    let part = Part { names: std.bytes.Bytes.new() }
+priv fn work(sh: Shared, p: disk.Progress) -> Part needs { std.os.Libc, std.sys.Fs, std.sys.Process, disk.VfsSys } {
+    step_aside()
+    let part = Part { chunk: Chunk.roomy() }
+    for _ in 0..GROUPS { part.twins.push([]) }
     let buf = std.bytes.Bytes.new()
     let mine: Vec<Job> = []
     let fresh: Vec<Job> = []
@@ -203,7 +267,7 @@ priv fn work(sh: Shared, p: disk.Progress, allowed: Vec<str>) -> Part needs { st
             .Some(j) => j
             .None => try { sh.queue.recv()? } catch { std.sync.ChannelClosed { .. } => break }
         }
-        read_dir(job, p, sh.tickets, allowed, mut buf, mut part, mut fresh)
+        read_dir(job, p, sh, mut buf, mut part, mut fresh)
         if fresh.len() > 0u64 {
             let _ = sh.pending.fetch_add(fresh.len(), .AcqRel)
             mine.append_move(move fresh)
@@ -221,80 +285,79 @@ priv fn work(sh: Shared, p: disk.Progress, allowed: Vec<str>) -> Part needs { st
         }
         if sh.pending.fetch_sub(1u64, .AcqRel) == 1u64 { sh.queue.close() }
     }
+    seal(mut part, Chunk.empty())
     part
 }
 
-/// Une las partes de todos los hilos en un solo árbol.
-priv fn build(root: str, move parts: Vec<Part>, dir_count: u64) -> disk.Tree {
+/// Une las partes de todos los hilos en un solo árbol. Los tramos no se copian: solo se colocan.
+priv fn build(root: str, move speller: disk.Speller, move parts: Vec<Part>, chunk_count: u64, mtime: i64) -> disk.Tree {
     let t = Tree.empty(root)
-    t.nodes.clear()
-    t.dirs.clear()
-    let total: u64 = 1
-    let name_bytes: u64 = 0
-    for p in parts { total += p.nodes.len(); name_bytes += p.names.len() }
-    t.nodes.reserve(total)
-    t.names.reserve(name_bytes)
-    t.nodes.push(Node { disk: 0u64, apparent: 0u64, mtime: 0i64, files: 0u32, name_off: 0u32, parent: ROOT, first: 0u32, count: 0u32, name_len: 0u16, flags: F_DIR })
+    t.speller = move speller
+    let none: [u8] = b""
+    let top = Chunk.empty()
+    top.add(t.speller, none, Facts { dir: true, disk: 0u64, size: 0u64, mtime })
+    t.chunks = []
+    t.chunks.push(move top)
+    for i in 1..chunk_count { t.chunks.push(Chunk.empty()) }
 
-    let none = Block { ticket: 0u32, first: 0u32, count: 0u32, own_disk: 0u64, own_mtime: 0i64, failed: true }
-    let blocks: Vec<Block> = Vec.with_capacity(dir_count)
-    for i in 0..dir_count { blocks.push(none) }
-    let links: Vec<Linked> = []
-    // Cada parte se suelta en cuanto se copia: con millones de archivos, tenerlas todas a la vez
-    // que el árbol duplicaría la memoria.
-    for p in move parts {
-        let base = t.nodes.len()
-        let name_base = t.names.len().to_u32()
-        for n in p.nodes { t.nodes.push(Node { name_off: n.name_off + name_base, ..n }) }
-        t.names.push_bytes(p.names.view_of())
-        for b in p.blocks { blocks[b.ticket.to_u64()] = Block { first: b.first + base.to_u32(), ..b } }
-        for l in p.links { links.push(Linked { node: l.node + base, ..l }) }
+    // Las carpetas se ordenan por profundidad: una madre siempre va antes que sus hijas.
+    let level: Vec<u64> = []
+    let total: u64 = 0
+    for p in parts { for block in p.rows { for r in block {
+        while level.len() <= r.depth.to_u64() { level.push(0u64) }
+        level[r.depth.to_u64()] += 1u64
+        total += 1u64
+    } } }
+    let next: u64 = 0
+    for i in 0..level.len() {
+        let n = level[i]
+        level[i] = next
+        next += n
     }
+    t.dirs = std.Vec.filled(total, DirRow {})
+
+    let twins: Vec<Vec<Vec<Twin>>> = []
+    let rows: Vec<Vec<Vec<Row>>> = []
+    for p in move parts {
+        let Part { done, rows: mine, twins: linked, .. } = move p
+        for f in move done {
+            let Filled { no, chunk } = move f
+            t.chunks[no.to_u64()] = move chunk
+        }
+        rows.push(move mine)
+        twins.push(move linked)
+    }
+    for mine in move rows { for block in move mine { for r in block {
+        let at = level[r.depth.to_u64()]
+        level[r.depth.to_u64()] += 1u64
+        t.dirs[at] = DirRow { node: r.node, first: r.first, count: r.count, own: r.own }
+        t.chunks[chunk_ix(r.node)].set_row(place(r.node), at.to_u32())
+        if r.failed { t.chunks[chunk_ix(r.node)].set_flag(place(r.node), F_ERROR) }
+    } } }
 
     // Un archivo con varios enlaces lo cuenta uno solo, siempre el mismo de un escaneo a otro.
-    links.sort_unstable_by { a, b =>
-        if a.dev != b.dev { a.dev.cmp(b.dev) }
-        else if a.ino != b.ino { a.ino.cmp(b.ino) }
-        else if a.key != b.key { a.key.cmp(b.key) }
-        else { a.node.cmp(b.node) }
-    }
-    for i in 1..links.len() {
-        let l = links[i]
-        if l.dev == links[i - 1u64].dev && l.ino == links[i - 1u64].ino {
-            let n = t.nodes[l.node]
-            n.disk = 0u64
-            n.apparent = 0u64
-            n.flags = n.flags | F_LINK
-            t.nodes[l.node] = n
+    let same: Vec<Twin> = []
+    for g in 0..GROUPS {
+        same.clear()
+        for k in 0..twins.len() {
+            let mine = std.mem.take(mut twins[k][g])
+            same.append_copy(mine)
+        }
+        same.sort_unstable_by { a, b =>
+            if a.id != b.id { a.id.cmp(b.id) } else if a.key != b.key { a.key.cmp(b.key) } else { a.node.cmp(b.node) }
+        }
+        for i in 1..same.len() {
+            if same[i].id == same[i - 1u64].id { t.chunks[chunk_ix(same[i].node)].set_flag(place(same[i].node), F_LINK) }
         }
     }
-
-    // Las carpetas se numeran al descubrirlas, así que una madre siempre va antes que sus hijas.
-    let node_of: Vec<u32> = Vec.with_capacity(dir_count)
-    for i in 0..dir_count { node_of.push(0u32) }
-    for i in 0..dir_count {
-        let b = blocks[i]
-        let at = node_of[i]
-        let d = t.nodes[at.to_u64()]
-        d.first = b.first
-        d.count = b.count
-        if b.failed { d.flags = d.flags | F_ERROR }
-        t.nodes[at.to_u64()] = d
-        t.dirs.push(DirRow { node: at, own_disk: b.own_disk, own_mtime: b.own_mtime })
-        for c in b.first..b.first + b.count {
-            let n = t.nodes[c.to_u64()]
-            n.parent = at
-            if n.is_dir() && !n.has(F_OTHER_FS) { node_of[n.first.to_u64()] = c }
-            if n.is_dir() && n.has(F_OTHER_FS) { n.first = 0u32 }
-            t.nodes[c.to_u64()] = n
-        }
-    }
+    // Lo que se soltó por el camino vuelve al sistema en vez de quedarse para luego.
+    let _ = std.mem.trim_heap()
     t
 }
 
 /// Escanea `root`, una ruta absoluta. Bloquea hasta terminar o hasta que `p.cancel` se active.
 pub fn scan(root: str, p: disk.Progress, count_hidden: bool) -> disk.ScanEnd
-    needs { std.os.Libc, std.sys.Fs, std.tasks.Tasks }
+    needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.tasks.Tasks, disk.VfsSys }
 {
     let t0 = std.perf.now_ns()
     let allowed = same_disk_mounts(read_mounts(), root)
@@ -307,19 +370,24 @@ pub fn scan(root: str, p: disk.Progress, count_hidden: bool) -> disk.ScanEnd
     } catch { std.os.Errno { code } => code }
     if code != 0 { return .Failed { why: errno_text(code) } }
 
-    let sh = Shared { queue: std.sync.Channel.unbounded<Job>(), pending: std.sync.Atomic.new(1u64), tickets: std.sync.Atomic.new(1u32) }
+    let sh = Shared {
+        queue: std.sync.Channel.unbounded<Job>(), speller: Speller.new(), allowed: move allowed,
+        pending: std.sync.Atomic.new(1u64), chunks: std.sync.Atomic.new(1u32),
+        room: Room.new(),
+    }
     let start = std.bytes.Bytes.new()
     start.push_str(root)
-    let _ = sh.queue.send(Job { ticket: 0u32, dev: stx.dev(), path: start })
-    let parts = std.tasks.run_workers(std.tasks.Tasks.width(), { _i => work(sh, p, allowed) })
-    let dir_count = sh.tickets.load(.Acquire).to_u64()
-    let Shared { queue, .. } = move sh
+    let _ = sh.queue.send(Job { node: ROOT, depth: 0u16, dev: stx.dev(), path: start })
+    let parts = std.tasks.run_workers(std.tasks.Tasks.width() * PER_CORE, { _i => work(sh, p) })
+    sh.room.release()
+    let chunk_count = sh.chunks.load(.Acquire).to_u64()
+    let Shared { queue, speller, .. } = move sh
     std.sync.Channel.release(move queue)
     if p.cancel.load(.Acquire) { return .Cancelled }
 
     let notes: Vec<str> = []
     for part in parts { for n in part.notes { if notes.len() < MAX_NOTES { notes.push(n.clone()) } } }
-    let t = build(root, move parts, dir_count)
+    let t = build(root, move speller, move parts, chunk_count, stx.mtime_sec)
     t.errors = p.errors.load(.Relaxed)
     t.total_up(count_hidden)
     t.elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000u64
