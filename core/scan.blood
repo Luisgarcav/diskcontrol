@@ -1,0 +1,327 @@
+/// Escaneo en paralelo: cada carpeta es un trabajo, y cualquier hilo libre toma el siguiente.
+namespace disk
+
+/// Bit de `statx` que dice que la entrada es la raíz de un montaje.
+priv const ATTR_MOUNT_ROOT: u64 = 0x2000u64
+priv const DENT_BYTES: u64 = 65536u64
+priv const SCAN_FLAGS: i32 = std.os.AT_SYMLINK_NOFOLLOW | std.os.AT_STATX_DONT_SYNC
+/// Mensajes de error que se guardan; el resto solo se cuenta.
+priv const MAX_NOTES: u64 = 50u64
+
+/// Contadores que la interfaz lee mientras el escaneo sigue.
+pub struct Progress {
+    pub files: std.sync.Atomic<u64>
+    pub dirs: std.sync.Atomic<u64>
+    pub bytes: std.sync.Atomic<u64>
+    pub errors: std.sync.Atomic<u64>
+    pub cancel: std.sync.Atomic<bool>
+}
+
+pub fn Progress.new() -> disk.Progress {
+    Progress {
+        files: std.sync.Atomic.new(0u64), dirs: std.sync.Atomic.new(0u64), bytes: std.sync.Atomic.new(0u64),
+        errors: std.sync.Atomic.new(0u64), cancel: std.sync.Atomic.new(false),
+    }
+}
+
+pub fn Progress.reset(p: disk.Progress) {
+    p.files.store(0u64, .Release)
+    p.dirs.store(0u64, .Release)
+    p.bytes.store(0u64, .Release)
+    p.errors.store(0u64, .Release)
+    p.cancel.store(false, .Release)
+}
+
+@derive(Copy, Eq)
+pub struct Counts { pub files: u64 = 0u64, pub dirs: u64 = 0u64, pub bytes: u64 = 0u64, pub errors: u64 = 0u64 }
+
+pub fn Progress.counts(p: disk.Progress) -> disk.Counts {
+    Counts { files: p.files.load(.Relaxed), dirs: p.dirs.load(.Relaxed), bytes: p.bytes.load(.Relaxed), errors: p.errors.load(.Relaxed) }
+}
+
+priv struct Job { ticket: u32, dev: u64, path: std.bytes.Bytes }
+
+/// Los hijos de una carpeta dentro de la parte de un hilo.
+@derive(Copy)
+priv struct Block { ticket: u32, first: u32, count: u32, own_disk: u64, own_mtime: i64, failed: bool }
+
+/// Un archivo con más de un enlace duro. `key` elige cuál de sus nombres lo cuenta.
+@derive(Copy)
+priv struct Linked { dev: u64, ino: u64, key: u64, node: u64 }
+
+/// Lo que junta un hilo; `build` une las partes.
+priv struct Part {
+    nodes: Vec<disk.Node> = []
+    names: std.bytes.Bytes
+    blocks: Vec<Block> = []
+    links: Vec<Linked> = []
+    notes: Vec<str> = []
+}
+
+pub enum ScanEnd {
+    Done { tree: disk.Tree, notes: Vec<str> },
+    Cancelled,
+    /// La raíz no se pudo abrir.
+    Failed { why: str },
+}
+
+priv fn hash_bytes(seed: u64, b: [u8]) -> u64 {
+    let h = seed ^ 0xcbf2_9ce4_8422_2325u64
+    for x in b { h = (h ^ x.to_u64()).wrapping_mul(0x0000_0100_0000_01b3u64) }
+    h
+}
+
+/// Texto corto para un código de error del sistema.
+pub fn errno_text(code: i32) -> str {
+    if code == std.os.EACCES || code == std.os.EPERM { "sin permiso" }
+    else if code == std.os.ENOENT { "ya no existe" }
+    else if code == std.os.EMFILE { "demasiados archivos abiertos" }
+    else if code == std.os.ENOTDIR { "no es una carpeta" }
+    else if code == std.os.ELOOP { "es un enlace simbólico" }
+    else { "error $code" }
+}
+
+priv fn note(mut part: Part, p: disk.Progress, path: [u8], code: i32) {
+    let _ = p.errors.fetch_add(1u64, .Relaxed)
+    if part.notes.len() < MAX_NOTES { part.notes.push("${std.text.from_utf8_lossy(path)}: ${errno_text(code)}") }
+}
+
+/// Un subvolumen btrfs sin montar se recorre, salvo que sea una instantánea: sus archivos son los
+/// mismos bloques que ya cuenta el original.
+priv fn in_snapshots(path: [u8]) -> bool {
+    let needle: [u8] = b"/.snapshots/"
+    std.bytes.find(path, 0u64, path.len, needle) < path.len
+}
+
+priv struct Shared {
+    queue: std.sync.Channel<Job>
+    /// Trabajos sin terminar. Al llegar a cero se cierra la cola y todos los hilos salen.
+    pending: std.sync.Atomic<u64>
+    tickets: std.sync.Atomic<u32>
+}
+
+priv fn read_dir(
+    job: view Job, p: disk.Progress, tickets: std.sync.Atomic<u32>, allowed: Vec<str>,
+    mut buf: std.bytes.Bytes, mut part: Part, mut out: Vec<Job>,
+) needs { std.os.Libc } {
+    let first = part.nodes.len()
+    let path = job.path.view_of()
+    let block = Block { ticket: job.ticket, first: first.to_u32(), count: 0u32, own_disk: 0u64, own_mtime: 0i64, failed: false }
+    let stx = std.os.zero_statx()
+    let files: u64 = 0
+    let bytes: u64 = 0
+    let path_key = hash_bytes(0u64, path)
+    try {
+        let dir = std.os.DirFd.open_path_bytes(path, false)?
+        defer std.os.DirFd.close_quiet(move dir)
+        dir.statx_self(std.os.STATX_LITE_MTIME, mut stx)?
+        block.own_disk = stx.blocks.saturating_mul(512u64)
+        block.own_mtime = stx.mtime_sec
+        bytes += block.own_disk
+        let cur = std.os.DirCursor.new()
+        while cur.next(dir, mut buf, DENT_BYTES)? is .Some(d) {
+            let code: i32 = try {
+                dir.statx_in(buf, d.name_off, d.name_len, SCAN_FLAGS, std.os.STATX_LITE_MTIME, mut stx)?
+                0
+            } catch { std.os.Errno { code } => code }
+            let name = buf.view_range(d.name_off, d.name_off + d.name_len)
+            if code != 0 {
+                // Borrado entre listarlo y mirarlo: no es un error que le importe a nadie.
+                if code != std.os.ENOENT {
+                    let full = child_path(path, name)
+                    note(mut part, p, full.view_of(), code)
+                }
+                continue
+            }
+            let is_dir = (stx.mode & 0xF000u16) == 0x4000u16
+            let flags = (if is_dir { F_DIR } else { 0u8 }) | (if name[0] == '.' { F_HIDDEN } else { 0u8 })
+            let node = Node {
+                disk: stx.blocks.saturating_mul(512u64), apparent: if is_dir { 0u64 } else { stx.size }, mtime: stx.mtime_sec,
+                files: if is_dir { 0u32 } else { 1u32 }, name_off: part.names.len().to_u32(), parent: 0u32,
+                first: 0u32, count: 0u32, name_len: name.len.to_u16(), flags,
+            }
+            part.names.push_bytes(name)
+            if is_dir {
+                let full = child_path(path, name)
+                let dev = stx.dev()
+                let mounted = (stx.attributes & ATTR_MOUNT_ROOT) != 0u64
+                let enter = if mounted {
+                    let shown = std.text.from_utf8_lossy(full.view_of())
+                    allowed.contains(shown)
+                } else { dev == job.dev || !in_snapshots(full.view_of()) }
+                if enter {
+                    let t = tickets.fetch_add(1u32, .Relaxed)
+                    node.first = t
+                    out.push(Job { ticket: t, dev, path: full })
+                } else {
+                    node.flags = node.flags | F_OTHER_FS
+                    node.disk = 0u64
+                }
+            } else {
+                files += 1u64
+                bytes += node.disk
+                if stx.nlink > 1u32 {
+                    part.links.push(Linked { dev: stx.dev(), ino: stx.ino, key: hash_bytes(path_key, name), node: part.nodes.len() })
+                }
+            }
+            part.nodes.push(node)
+        }
+    } catch {
+        std.os.Errno { code } => {
+            block.failed = true
+            note(mut part, p, path, code)
+        },
+    }
+    block.count = (part.nodes.len() - first).to_u32()
+    part.blocks.push(block)
+    let _ = p.files.fetch_add(files, .Relaxed)
+    let _ = p.dirs.fetch_add(1u64, .Relaxed)
+    let _ = p.bytes.fetch_add(bytes, .Relaxed)
+}
+
+priv fn child_path(dir: [u8], name: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(dir.len + name.len + 1u64)
+    out.push_bytes(dir)
+    if dir.len > 0u64 && dir[dir.len - 1u64] != '/' { out.push_byte('/') }
+    out.push_bytes(name)
+    out
+}
+
+/// Un hilo: vacía su pila, y cuando la cola común está vacía le deja las carpetas más altas, que
+/// suelen ser las que más trabajo esconden.
+priv fn work(sh: Shared, p: disk.Progress, allowed: Vec<str>) -> Part needs { std.os.Libc } {
+    let part = Part { names: std.bytes.Bytes.new() }
+    let buf = std.bytes.Bytes.new()
+    let mine: Vec<Job> = []
+    let fresh: Vec<Job> = []
+    loop {
+        if p.cancel.load(.Relaxed) {
+            sh.queue.close()
+            break
+        }
+        let job: Job = match (try mine.pop()).ok() {
+            .Some(j) => j
+            .None => try { sh.queue.recv()? } catch { std.sync.ChannelClosed { .. } => break }
+        }
+        read_dir(job, p, sh.tickets, allowed, mut buf, mut part, mut fresh)
+        if fresh.len() > 0u64 {
+            let _ = sh.pending.fetch_add(fresh.len(), .AcqRel)
+            mine.append_move(move fresh)
+            fresh = []
+        }
+        if mine.len() > 1u64 && sh.queue.len() == 0u64 {
+            let give = mine.len() / 2u64
+            let keep: Vec<Job> = []
+            for i in 0..mine.len() - give {
+                if (try mine.pop()).ok() is .Some(j) { keep.push(j) }
+            }
+            for j in move mine { let _ = sh.queue.send(move j) }
+            keep.reverse()
+            mine = move keep
+        }
+        if sh.pending.fetch_sub(1u64, .AcqRel) == 1u64 { sh.queue.close() }
+    }
+    part
+}
+
+/// Une las partes de todos los hilos en un solo árbol.
+priv fn build(root: str, move parts: Vec<Part>, dir_count: u64) -> disk.Tree {
+    let t = Tree.empty(root)
+    t.nodes.clear()
+    t.dirs.clear()
+    let total: u64 = 1
+    let name_bytes: u64 = 0
+    for p in parts { total += p.nodes.len(); name_bytes += p.names.len() }
+    t.nodes.reserve(total)
+    t.names.reserve(name_bytes)
+    t.nodes.push(Node { disk: 0u64, apparent: 0u64, mtime: 0i64, files: 0u32, name_off: 0u32, parent: ROOT, first: 0u32, count: 0u32, name_len: 0u16, flags: F_DIR })
+
+    let none = Block { ticket: 0u32, first: 0u32, count: 0u32, own_disk: 0u64, own_mtime: 0i64, failed: true }
+    let blocks: Vec<Block> = Vec.with_capacity(dir_count)
+    for i in 0..dir_count { blocks.push(none) }
+    let links: Vec<Linked> = []
+    // Cada parte se suelta en cuanto se copia: con millones de archivos, tenerlas todas a la vez
+    // que el árbol duplicaría la memoria.
+    for p in move parts {
+        let base = t.nodes.len()
+        let name_base = t.names.len().to_u32()
+        for n in p.nodes { t.nodes.push(Node { name_off: n.name_off + name_base, ..n }) }
+        t.names.push_bytes(p.names.view_of())
+        for b in p.blocks { blocks[b.ticket.to_u64()] = Block { first: b.first + base.to_u32(), ..b } }
+        for l in p.links { links.push(Linked { node: l.node + base, ..l }) }
+    }
+
+    // Un archivo con varios enlaces lo cuenta uno solo, siempre el mismo de un escaneo a otro.
+    links.sort_unstable_by { a, b =>
+        if a.dev != b.dev { a.dev.cmp(b.dev) }
+        else if a.ino != b.ino { a.ino.cmp(b.ino) }
+        else if a.key != b.key { a.key.cmp(b.key) }
+        else { a.node.cmp(b.node) }
+    }
+    for i in 1..links.len() {
+        let l = links[i]
+        if l.dev == links[i - 1u64].dev && l.ino == links[i - 1u64].ino {
+            let n = t.nodes[l.node]
+            n.disk = 0u64
+            n.apparent = 0u64
+            n.flags = n.flags | F_LINK
+            t.nodes[l.node] = n
+        }
+    }
+
+    // Las carpetas se numeran al descubrirlas, así que una madre siempre va antes que sus hijas.
+    let node_of: Vec<u32> = Vec.with_capacity(dir_count)
+    for i in 0..dir_count { node_of.push(0u32) }
+    for i in 0..dir_count {
+        let b = blocks[i]
+        let at = node_of[i]
+        let d = t.nodes[at.to_u64()]
+        d.first = b.first
+        d.count = b.count
+        if b.failed { d.flags = d.flags | F_ERROR }
+        t.nodes[at.to_u64()] = d
+        t.dirs.push(DirRow { node: at, own_disk: b.own_disk, own_mtime: b.own_mtime })
+        for c in b.first..b.first + b.count {
+            let n = t.nodes[c.to_u64()]
+            n.parent = at
+            if n.is_dir() && !n.has(F_OTHER_FS) { node_of[n.first.to_u64()] = c }
+            if n.is_dir() && n.has(F_OTHER_FS) { n.first = 0u32 }
+            t.nodes[c.to_u64()] = n
+        }
+    }
+    t
+}
+
+/// Escanea `root`, una ruta absoluta. Bloquea hasta terminar o hasta que `p.cancel` se active.
+pub fn scan(root: str, p: disk.Progress, count_hidden: bool) -> disk.ScanEnd
+    needs { std.os.Libc, std.sys.Fs, std.tasks.Tasks }
+{
+    let t0 = std.perf.now_ns()
+    let allowed = same_disk_mounts(read_mounts(), root)
+    let stx = std.os.zero_statx()
+    let code: i32 = try {
+        let dir = std.os.DirFd.open_path_bytes(root, false)?
+        defer std.os.DirFd.close_quiet(move dir)
+        dir.statx_self(std.os.STATX_LITE_MTIME, mut stx)?
+        0
+    } catch { std.os.Errno { code } => code }
+    if code != 0 { return .Failed { why: errno_text(code) } }
+
+    let sh = Shared { queue: std.sync.Channel.unbounded<Job>(), pending: std.sync.Atomic.new(1u64), tickets: std.sync.Atomic.new(1u32) }
+    let start = std.bytes.Bytes.new()
+    start.push_str(root)
+    let _ = sh.queue.send(Job { ticket: 0u32, dev: stx.dev(), path: start })
+    let parts = std.tasks.run_workers(std.tasks.Tasks.width(), { _i => work(sh, p, allowed) })
+    let dir_count = sh.tickets.load(.Acquire).to_u64()
+    let Shared { queue, .. } = move sh
+    std.sync.Channel.release(move queue)
+    if p.cancel.load(.Acquire) { return .Cancelled }
+
+    let notes: Vec<str> = []
+    for part in parts { for n in part.notes { if notes.len() < MAX_NOTES { notes.push(n.clone()) } } }
+    let t = build(root, move parts, dir_count)
+    t.errors = p.errors.load(.Relaxed)
+    t.total_up(count_hidden)
+    t.elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000u64
+    .Done { tree: t, notes }
+}

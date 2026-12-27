@@ -1,0 +1,142 @@
+/// Qué montajes pertenecen al mismo disco que se escanea, y cuánto espacio queda.
+namespace disk
+
+/// Una línea de `/proc/self/mountinfo`.
+pub struct Mount {
+    pub point: str
+    /// Subcarpeta del sistema de archivos que se ve en `point` (el subvolumen, en btrfs).
+    pub fs_root: str
+    pub fstype: str
+    pub source: str
+}
+
+@derive(Copy, Eq)
+pub struct Space { pub total: u64 = 0u64, pub free: u64 = 0u64, pub available: u64 = 0u64 }
+
+pub fn Space.used(s: disk.Space) -> u64 { s.total.saturating_sub(s.free) }
+
+/// `struct statvfs` de glibc en x86_64 y aarch64; lo que sigue a `f_bavail` no se usa.
+@repr(C)
+@derive(Copy)
+priv struct StatVfs {
+    bsize: u64, frsize: u64, blocks: u64, bfree: u64, bavail: u64,
+    rest: [u64; 16],
+}
+
+pub shareable extern service VfsSys {
+    @target(os: "linux")
+    priv fn statvfs(path: std.ffi.CStr, mut out: StatVfs) -> i32 fails { std.os.Errno } = "statvfs";
+}
+
+/// Espacio del volumen que contiene `path`.
+pub fn space_of(path: str) -> Option<disk.Space> needs { disk.VfsSys } {
+    let st = StatVfs { bsize: 0u64, frsize: 0u64, blocks: 0u64, bfree: 0u64, bavail: 0u64, rest: [0u64; 16] }
+    try {
+        provide { std.mem.Arena } {
+            let _ = VfsSys.statvfs(std.ffi.CStr.from_str(path)?, mut st)?
+        }
+        let unit = if st.frsize == 0u64 { st.bsize } else { st.frsize }
+        .Some(Space {
+            total: st.blocks.saturating_mul(unit),
+            free: st.bfree.saturating_mul(unit),
+            available: st.bavail.saturating_mul(unit),
+        })
+    } catch { std.os.Errno { .. } | std.Malformed { .. } => .None }
+}
+
+/// `path` es `dir` o está dentro de `dir`.
+pub fn is_within(path: str, dir: str) -> bool {
+    if dir == "/" { return path.starts_with("/") }
+    if !path.starts_with(dir) { return false }
+    path.len() == dir.len() || path[dir.len()..dir.len() + 1u64] == "/"
+}
+
+/// `mountinfo` escribe espacios, tabuladores y barras invertidas como `\040`.
+priv fn unescape(raw: str) -> str {
+    if !raw.contains("\\") { return raw.clone() }
+    let src: [u8] = raw
+    let out = std.bytes.Bytes.with_capacity(src.len)
+    let i: u64 = 0
+    while i < src.len {
+        if src[i] == '\\' && i + 3u64 < src.len
+            && src[i + 1u64] >= '0' && src[i + 1u64] <= '3'
+            && src[i + 2u64] >= '0' && src[i + 2u64] <= '7'
+            && src[i + 3u64] >= '0' && src[i + 3u64] <= '7'
+        {
+            out.push_byte((src[i + 1u64] - '0') * 64u8 + (src[i + 2u64] - '0') * 8u8 + (src[i + 3u64] - '0'))
+            i += 4u64
+        } else {
+            out.push_byte(src[i])
+            i += 1u64
+        }
+    }
+    out.into_str_lossy()
+}
+
+pub fn parse_mounts(table: str) -> Vec<disk.Mount> {
+    let out: Vec<disk.Mount> = []
+    for line in table.lines() {
+        let halves = line.splitn(" - ", 2u64)
+        if halves.len() != 2u64 { continue }
+        let left = halves[0].split_whitespace()
+        let right = halves[1].split_whitespace()
+        if left.len() < 5u64 || right.len() < 2u64 { continue }
+        out.push(Mount {
+            fs_root: unescape(left[3]), point: unescape(left[4]),
+            fstype: right[0].clone(), source: unescape(right[1]),
+        })
+    }
+    out
+}
+
+/// La tabla de montajes de este proceso. Vacía si no se pudo leer.
+pub fn read_mounts() -> Vec<disk.Mount> needs { std.sys.Fs } {
+    let raw = std.bytes.Bytes.new()
+    try { std.sys.Fs.read_into("/proc/self/mountinfo", mut raw)? } catch { std.sys.IoError { .. } => return [] }
+    parse_mounts(raw.into_str_lossy())
+}
+
+priv fn is_snapshot(m: disk.Mount) -> bool {
+    m.point.ends_with("/.snapshots") || m.fs_root.contains("snapshots")
+}
+
+/// Montajes bajo `root` que sí pertenecen a su disco: otros subvolúmenes btrfs del mismo
+/// dispositivo. Se quedan fuera las copias (montajes *bind*, instantáneas) para no contar dos
+/// veces los mismos datos, y cualquier otro sistema de archivos.
+pub fn same_disk_mounts(mounts: Vec<disk.Mount>, root: str) -> Vec<str> {
+    let own: Option<u64> = .None
+    for i in 0..mounts.len() {
+        if !is_within(root, mounts[i].point) { continue }
+        let better = match own { .Some(o) => mounts[i].point.len() >= mounts[o].point.len(), .None => true }
+        if better { own = .Some(i) }
+    }
+    let .Some(o) = own else { return [] }
+    if mounts[o].fstype != "btrfs" || !mounts[o].source.starts_with("/dev/") { return [] }
+
+    let candidates: Vec<u64> = []
+    for i in 0..mounts.len() {
+        if mounts[i].point != root && is_within(mounts[i].point, root) && i != o { candidates.push(i) }
+    }
+    candidates.sort_by { a, b => mounts[a].point.len().cmp(mounts[b].point.len()) }
+
+    let kept: Vec<str> = [mounts[o].fs_root.clone()]
+    let out: Vec<str> = []
+    for i in candidates {
+        let m = mounts[i]
+        let same = 0u64
+        for other in mounts { if other.point == m.point { same += 1u64 } }
+        if same != 1u64 || m.fstype != "btrfs" || m.source != mounts[o].source || is_snapshot(m) { continue }
+        let overlaps = false
+        for k in kept { if is_within(m.fs_root, k) || is_within(k, m.fs_root) { overlaps = true } }
+        if overlaps { continue }
+        kept.push(m.fs_root.clone())
+        out.push(m.point.clone())
+    }
+    out
+}
+
+/// Si `path` es un punto de montaje o tiene uno dentro.
+pub fn holds_mount(mounts: Vec<disk.Mount>, path: str) -> bool {
+    for m in mounts { if is_within(m.point, path) { return true } }
+    false
+}

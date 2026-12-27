@@ -1,0 +1,47 @@
+/// `diskcontrol --resumen RUTA`: el mismo escaneo, en texto y sin abrir ventana.
+namespace diskcontrol
+
+/// Escribe una línea. `false` si nadie lee la salida, como en `| head`.
+fn line(s: str) -> bool needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out("$s\n")?; true } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn summary(root: str) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, disk.VfsSys } {
+    let p = disk.Progress.new()
+    let t: disk.Tree = match move disk.scan(root, p, true) {
+        .Done { tree, notes } => {
+            for n in notes { std.sys.Stdio.eprintln("aviso: $n") }
+            tree
+        }
+        .Cancelled => return 1u8
+        .Failed { why } => {
+            std.sys.Stdio.eprintln("No se pudo escanear $root: $why")
+            return 1u8
+        }
+    }
+    let t0 = std.perf.now_ns()
+    disk.classify(mut t)
+    let class_ms = (std.perf.now_ns() - t0) / 1_000_000u64
+    let r = t.node(disk.ROOT)
+    line("$root")
+    line("  ocupado    ${disk.human_size(r.disk)} (${r.disk} bytes)")
+    line("  aparente   ${disk.human_size(r.apparent)}")
+    line("  archivos   ${disk.human_count(r.files.to_u64())}")
+    line("  carpetas   ${disk.human_count(t.dirs.len())}")
+    line("  sin leer   ${t.errors}")
+    line("  tiempo     ${t.elapsed_ms} ms, más ${class_ms} ms de clasificación")
+    if disk.space_of(root) is .Some(s) {
+        line("  disco      ${disk.human_size(s.available)} libres de ${disk.human_size(s.total)}")
+    }
+    line("\nMayores:")
+    let kids = t.ranked(disk.ROOT, .Disk)
+    for i in 0..std.num.min(kids.len(), 10u64) {
+        let n = t.node(kids[i].id)
+        line("  ${disk.human_size(n.disk)}\t${n.kind().label()}\t${t.name(kids[i].id)}")
+    }
+    line("\nVale la pena mirar:")
+    for h in disk.hints(t, 8u64) {
+        line("  ${disk.human_size(h.size)}\t${h.why.label()}\t${t.path(h.id)}")
+    }
+    0u8
+}

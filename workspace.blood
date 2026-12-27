@@ -1,0 +1,10 @@
+/// `core` no sabe nada de la ventana: escaneo, árbol, mosaico, clasificación y borrado.
+/// `app` es la interfaz. `pkg/` lo descarga `scripts/setup` y no se edita a mano.
+Workspace {
+    members: [
+        "core", "app",
+        "pkg/abi", "pkg/verify", 
+        "pkg/ui", "pkg/ui/app", "pkg/ui/authority", "pkg/ui/doc", "pkg/ui/handoff", "pkg/ui/render_plan", "pkg/ui/tokens",
+    ]
+    default: ["app"]
+}

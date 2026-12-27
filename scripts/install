@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# Pone diskcontrol en el lanzador de aplicaciones de este usuario. El programa se queda aquí: si
+# mueves la carpeta, vuelve a ejecutarlo. Con --quitar deshace lo que hizo.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+data=${XDG_DATA_HOME:-$HOME/.local/share}
+entry=$data/applications/diskcontrol.desktop
+icon=$data/icons/hicolor/scalable/apps/diskcontrol.svg
+
+# Con un índice de iconos sin actualizar, el lanzador no ve el nuevo.
+refresh() {
+    if [ -f "$data/icons/hicolor/icon-theme.cache" ] && command -v gtk-update-icon-cache > /dev/null; then
+        gtk-update-icon-cache -q -t -f "$data/icons/hicolor" || true
+    fi
+}
+
+if [ "${1:-}" = --quitar ]; then
+    rm -f -- "$entry" "$icon"
+    refresh
+    echo "Quitado del lanzador"
+    exit 0
+fi
+
+[ -x "$root/out/diskcontrol" ] || "$root/scripts/build"
+mkdir -p "$(dirname "$entry")" "$(dirname "$icon")"
+cp "$root/assets/diskcontrol.svg" "$icon"
+cat > "$entry" <<EOF
+[Desktop Entry]
+Type=Application
+Name=diskcontrol
+GenericName=Uso del disco
+Comment=Mira qué ocupa el disco y quita lo que sobra
+Exec="$root/out/diskcontrol" %f
+TryExec=$root/out/diskcontrol
+Icon=diskcontrol
+Terminal=false
+Categories=System;Filesystem;
+Keywords=disco;espacio;almacenamiento;limpiar;carpetas;disk;usage;blood;
+StartupNotify=true
+StartupWMClass=diskcontrol
+MimeType=inode/directory;
+Actions=todo;
+
+[Desktop Action todo]
+Name=Escanear el disco entero
+Exec="$root/out/diskcontrol" /
+EOF
+refresh
+echo "En el lanzador: diskcontrol"

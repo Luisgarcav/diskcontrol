@@ -1,0 +1,333 @@
+/// Mover a la papelera y borrar.
+///
+/// Dos capas de protección. `refusal` decide con la ruta y la tabla de montajes, sin tocar el
+/// disco. `open_parent` llega al elemento abriendo una carpeta tras otra sin seguir enlaces, y se
+/// comprueba que siga siendo el mismo archivo que se marcó. Las dos se repiten justo antes de
+/// actuar. Ninguna ruta pasa nunca por una shell.
+namespace disk
+
+/// Lo que se marcó, identificado por dispositivo e inodo además de por su ruta.
+pub struct Target {
+    pub path: str
+    pub dev: u64
+    pub ino: u64
+    pub is_dir: bool
+}
+
+@derive(Copy, Eq)
+pub enum How { Trash, Forever }
+
+/// Contra qué se juzga cada ruta. Todas absolutas y sin enlaces.
+pub struct Fence {
+    /// La carpeta escaneada: fuera de ella no se toca nada.
+    pub root: str
+    pub home: str
+    /// `$XDG_DATA_HOME/Trash`, o `~/.local/share/Trash`.
+    pub trash: str
+}
+
+/// Lo que pertenece al sistema o a sus paquetes. Tampoco se borra una carpeta que contenga uno.
+priv const SYSTEM_TREES: [str; 18] = [
+    "/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/lib32", "/libx32", "/nix/store", "/gnu/store",
+    "/proc", "/run", "/sbin", "/sys", "/usr", "/var/lib", "/efi", "/home/linuxbrew/.linuxbrew",
+]
+
+/// Una ruta absoluta sin componentes vacíos, `.` ni `..`, ni bytes que no sean UTF-8.
+priv fn is_plain(path: str) -> bool {
+    if !path.starts_with("/") || path.contains("\0") || path.contains("\u{fffd}") { return false }
+    if path == "/" { return true }
+    let parts = path.split("/")
+    for i in 1..parts.len() {
+        if parts[i] == "" || parts[i] == "." || parts[i] == ".." { return false }
+    }
+    true
+}
+
+/// Por qué no se debe borrar `path`, o `None` si se puede.
+pub fn refusal(path: str, fence: disk.Fence, mounts: Vec<disk.Mount>) -> Option<str> {
+    if !is_plain(path) || !is_plain(fence.root) || !is_plain(fence.home) { return .Some("la ruta tiene caracteres que no se pueden comprobar") }
+    if path == "/" { return .Some("es la raíz del sistema") }
+    if path == fence.root { return .Some("es la carpeta escaneada") }
+    if !is_within(path, fence.root) { return .Some("está fuera de lo escaneado") }
+    if path == fence.home { return .Some("es tu carpeta personal") }
+    if is_within(fence.home, path) { return .Some("contiene tu carpeta personal") }
+    // La carpeta personal nunca es del sistema, viva donde viva.
+    if !is_within(path, fence.home) {
+        for s in SYSTEM_TREES {
+            if is_within(path, s) { return .Some("es del sistema: $s") }
+            if is_within(s, path) { return .Some("contiene $s, que es del sistema") }
+        }
+    }
+    for m in mounts {
+        if m.point == path { return .Some("es un punto de montaje") }
+        if is_within(m.point, path) { return .Some("tiene un disco montado dentro: ${m.point}") }
+    }
+    .None
+}
+
+/// Lo mismo, más lo que solo impide usar la papelera.
+pub fn trash_refusal(path: str, fence: disk.Fence) -> Option<str> {
+    if is_within(path, fence.trash) { return .Some("ya está en la papelera") }
+    if is_within(fence.trash, path) { return .Some("contiene la papelera") }
+    .None
+}
+
+/// Quién borra de verdad. Las pruebas ponen uno que solo anota.
+pub shareable service Eraser {
+    fn unlink(dir: std.os.DirFd, name: [u8]) fails { std.os.Errno };
+    fn rmdir(dir: std.os.DirFd, name: [u8]) fails { std.os.Errno };
+}
+
+pub layer DiskEraser: disk.Eraser needs { std.os.Libc } {
+    fn unlink(dir: std.os.DirFd, name: [u8]) fails { std.os.Errno } { dir.unlink_at_bytes(name, 0i32)? }
+    fn rmdir(dir: std.os.DirFd, name: [u8]) fails { std.os.Errno } { dir.unlink_at_bytes(name, std.os.AT_REMOVEDIR)? }
+}
+
+priv struct Split { parent: str, leaf: str }
+
+priv fn split_path(path: str) -> Split {
+    let at: u64 = 0
+    let raw: [u8] = path
+    for i in 0..raw.len { if raw[i] == '/' { at = i } }
+    Split { parent: if at == 0u64 { "/" } else { path[0..at].clone() }, leaf: path[at + 1u64..path.len()].clone() }
+}
+
+/// Abre `dir` componente a componente. Falla si alguno es un enlace simbólico.
+priv fn open_plain(dir: str) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
+    let at = std.os.DirFd.open_dir_nofollow("/")?
+    for part in dir.split("/") {
+        if part == "" { continue }
+        let next: std.os.DirFd = try { at.open_dir_at_nofollow(part)? } catch {
+            std.os.Errno { code } => {
+                std.os.DirFd.close_quiet(move at)
+                fail std.os.Errno { code }
+            }
+        }
+        std.os.DirFd.close_quiet(move at)
+        at = move next
+    }
+    at
+}
+
+priv const LEAF_FLAGS: i32 = std.os.AT_SYMLINK_NOFOLLOW
+
+priv fn stat_leaf(dir: std.os.DirFd, leaf: str, mut stx: std.os.StatxBuf) needs { std.os.Libc } fails { std.os.Errno } {
+    let name = std.bytes.Bytes.new()
+    name.push_str(leaf)
+    // `statx_in` entrega el búfer tal cual al sistema, que espera un cero al final.
+    name.push_byte(0u8)
+    dir.statx_in(name, 0u64, name.len() - 1u64, LEAF_FLAGS, std.os.STATX_LITE_MTIME, mut stx)?
+}
+
+/// Identifica lo que hay ahora en `path`, para marcarlo.
+pub fn identify(path: str) -> Result<disk.Target, str> needs { std.os.Libc } {
+    let s = split_path(path)
+    try {
+        let dir = open_plain(s.parent)?
+        defer std.os.DirFd.close_quiet(move dir)
+        let stx = std.os.zero_statx()
+        stat_leaf(dir, s.leaf, mut stx)?
+        .Ok(Target { path: path.clone(), dev: stx.dev(), ino: stx.ino, is_dir: (stx.mode & 0xF000u16) == 0x4000u16 })
+    } catch {
+        std.os.Errno { code } => .Err(if code == std.os.ELOOP || code == std.os.ENOTDIR { "se llega por un enlace simbólico" } else { errno_text(code) })
+    }
+}
+
+/// Lo que lleva hecho un borrado, para mostrarlo y poder detenerlo.
+pub struct Work {
+    pub done: std.sync.Atomic<u64>
+    pub stop: std.sync.Atomic<bool>
+}
+
+pub fn Work.new() -> disk.Work { Work { done: std.sync.Atomic.new(0u64), stop: std.sync.Atomic.new(false) } }
+
+/// Fallos de un borrado: cuántos, y el primero con su ruta.
+priv struct Trouble { count: u64 = 0u64, first: str = "" }
+
+priv fn Trouble.add(mut t: Trouble, path: str, why: str) {
+    if t.count == 0u64 { t.first = "$path: $why" }
+    t.count += 1u64
+}
+
+/// Carpetas abiertas a la vez como mucho. Cada nivel mantiene una.
+priv const MAX_DEPTH: u64 = 400u64
+
+@derive(Copy)
+priv struct Span { off: u64, len: u64, dir: bool }
+
+/// Vacía `dir`, sin salir de `dev` ni seguir enlaces. Lo que falla se anota y se sigue con lo demás.
+priv fn empty_dir(dir: std.os.DirFd, dev: u64, path: str, depth: u64, w: disk.Work, mut bad: Trouble)
+    needs { std.os.Libc, disk.Eraser }
+{
+    let names = std.bytes.Bytes.new()
+    let kids: Vec<Span> = []
+    let code: i32 = try {
+        let buf = std.bytes.Bytes.new()
+        let stx = std.os.zero_statx()
+        let cur = std.os.DirCursor.new()
+        while cur.next(dir, mut buf, 32768u64)? is .Some(d) {
+            // El tipo de `readdir` puede venir vacío, y un enlace a una carpeta no es una carpeta.
+            let is_dir = if d.dtype == 0u8 {
+                dir.statx_in(buf, d.name_off, d.name_len, LEAF_FLAGS, std.os.STATX_LITE_MTIME, mut stx)?
+                (stx.mode & 0xF000u16) == 0x4000u16
+            } else { d.dtype == 4u8 }
+            kids.push(Span { off: names.len(), len: d.name_len, dir: is_dir })
+            names.push_bytes(buf.view_range(d.name_off, d.name_off + d.name_len))
+        }
+        0
+    } catch { std.os.Errno { code } => code }
+    if code != 0 { bad.add(path, errno_text(code)) }
+    for k in kids {
+        if w.stop.load(.Relaxed) { return }
+        let name = names.view_range(k.off, k.off + k.len)
+        let here = "$path/${std.text.from_utf8_lossy(name)}"
+        if k.dir {
+            erase_dir(dir, name, dev, here, depth + 1u64, w, mut bad)
+        } else {
+            let c: i32 = try { Eraser.unlink(dir, name)?; 0 } catch { std.os.Errno { code } => code }
+            if c == 0 { let _ = w.done.fetch_add(1u64, .Relaxed) }
+            else if c != std.os.ENOENT { bad.add(here, errno_text(c)) }
+        }
+    }
+}
+
+priv fn erase_dir(parent: std.os.DirFd, name: [u8], dev: u64, path: str, depth: u64, w: disk.Work, mut bad: Trouble)
+    needs { std.os.Libc, disk.Eraser }
+{
+    if depth > MAX_DEPTH {
+        bad.add(path, "demasiados niveles de carpetas")
+        return
+    }
+    let before = bad.count
+    let code: i32 = try {
+        let dir = parent.open_dir_at_nofollow_bytes(name)?
+        defer std.os.DirFd.close_quiet(move dir)
+        let stx = std.os.zero_statx()
+        dir.statx_self(std.os.STATX_LITE_MTIME, mut stx)?
+        if stx.dev() != dev {
+            bad.add(path, "es otro disco, no se toca")
+        } else {
+            empty_dir(dir, dev, path, depth, w, mut bad)
+        }
+        0
+    } catch { std.os.Errno { code } => code }
+    if code != 0 { bad.add(path, errno_text(code)); return }
+    // Si algo de dentro quedó, la carpeta no está vacía y no hay nada más que intentar.
+    if bad.count != before || w.stop.load(.Relaxed) { return }
+    let c: i32 = try { Eraser.rmdir(parent, name)?; 0 } catch { std.os.Errno { code } => code }
+    if c == 0 { let _ = w.done.fetch_add(1u64, .Relaxed) }
+    else if c != std.os.ENOENT { bad.add(path, errno_text(c)) }
+}
+
+/// Codifica una ruta como pide la especificación de la papelera de freedesktop.
+priv fn percent(path: str) -> str {
+    let raw: [u8] = path
+    let out = std.bytes.Bytes.new()
+    let hex: [u8] = b"0123456789ABCDEF"
+    for b in raw {
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || b == '/' || b == '-' || b == '_' || b == '.' || b == '~'
+        if plain { out.push_byte(b) } else {
+            out.push_byte('%')
+            out.push_byte(hex[(b >> 4u8).to_u64()])
+            out.push_byte(hex[(b & 15u8).to_u64()])
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Crea `name` en `dir` con `text`, y falla si ya existía.
+priv fn create_new(dir: std.os.DirFd, name: str, text: str) needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = dir.open_at_bytes(name, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL, 0o600u32)?
+    defer std.os.close_quiet(move fd)
+    std.os.write_all(fd, text)?
+}
+
+/// Mueve `leaf` a la papelera del usuario. `stamp` es la fecha local, `AAAA-MM-DDThh:mm:ss`.
+priv fn to_trash(parent: std.os.DirFd, leaf: str, path: str, trash: str, stamp: str)
+    needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError }
+{
+    std.sys.Fs.make_dir_all(trash)?
+    for sub in ["files", "info"] {
+        if !std.sys.Fs.exists("$trash/$sub")? { std.sys.Fs.create_dir_mode("$trash/$sub", 0o700u32)? }
+    }
+    let files = std.os.DirFd.open_dir_nofollow("$trash/files")?
+    defer std.os.DirFd.close_quiet(move files)
+    let info = std.os.DirFd.open_dir_nofollow("$trash/info")?
+    defer std.os.DirFd.close_quiet(move info)
+    let text = "[Trash Info]\nPath=${percent(path)}\nDeletionDate=$stamp\n"
+    let n: u64 = 1
+    let name = loop {
+        let name = if n == 1u64 { leaf.clone() } else { "$leaf.$n" }
+        // La ficha se crea primero y en exclusiva: es lo que reserva el nombre.
+        let c: i32 = try { create_new(info, "$name.trashinfo", text)?; 0 } catch { std.os.Errno { code } => code }
+        if c == 0 {
+            let stx = std.os.zero_statx()
+            let taken = try { stat_leaf(files, name, mut stx)?; true } catch { std.os.Errno { .. } => false }
+            if !taken { break name }
+        } else if c != std.os.EEXIST { fail std.os.Errno { code: c } }
+        n += 1u64
+        if n > 10_000u64 { fail std.os.Errno { code: std.os.EEXIST } }
+    }
+    let c: i32 = try { parent.rename_at_bytes(leaf, files, name)?; 0 } catch { std.os.Errno { code } => code }
+    if c != 0 {
+        // La ficha recién creada no describe nada: se quita.
+        let _ = (try info.unlink_at_bytes("$name.trashinfo", 0i32)).ok()
+        fail std.os.Errno { code: c }
+    }
+}
+
+/// Papelera del escritorio para lo que vive en otro volumen, donde no basta con renombrar.
+priv fn gio_trash(path: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("gio")
+    std.sys.arg(mut cmd, "trash")
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, path)
+    try { std.sys.Process.run_status(cmd)?.status is .Code { code: 0u8 } } catch { std.sys.IoError { .. } => false }
+}
+
+/// Quita un elemento. Devuelve por qué falló, o `None` si salió bien.
+pub fn remove(t: disk.Target, how: disk.How, fence: disk.Fence, stamp: str, w: disk.Work) -> Option<str>
+    needs { std.os.Libc, std.sys.Fs, std.sys.Process, disk.Eraser }
+{
+    // Otra vez, con la tabla de montajes de ahora: pudo cambiar mientras se revisaba la lista.
+    if refusal(t.path, fence, read_mounts()) is .Some(why) { return .Some(why) }
+    if how == .Trash { if trash_refusal(t.path, fence) is .Some(why) { return .Some(why) } }
+    let s = split_path(t.path)
+    try {
+        let parent = open_plain(s.parent)?
+        defer std.os.DirFd.close_quiet(move parent)
+        let stx = std.os.zero_statx()
+        stat_leaf(parent, s.leaf, mut stx)?
+        if stx.dev() != t.dev || stx.ino != t.ino { return .Some("cambió desde que lo marcaste; vuelve a escanear") }
+        match how {
+            .Trash => {
+                let c: i32 = try { to_trash(parent, s.leaf, t.path, fence.trash, stamp)?; 0 } catch {
+                    std.os.Errno { code } => code
+                    std.sys.IoError { .. } => return .Some("no se pudo preparar la papelera")
+                }
+                if c == 0 { let _ = w.done.fetch_add(1u64, .Relaxed); return .None }
+                if c == std.os.EXDEV {
+                    if gio_trash(t.path) { let _ = w.done.fetch_add(1u64, .Relaxed); return .None }
+                    return .Some("está en otro volumen y la papelera no lo admite")
+                }
+                .Some(errno_text(c))
+            }
+            .Forever => {
+                let bad = Trouble {}
+                if t.is_dir {
+                    erase_dir(parent, s.leaf, t.dev, t.path, 0u64, w, mut bad)
+                } else {
+                    Eraser.unlink(parent, s.leaf)?
+                    let _ = w.done.fetch_add(1u64, .Relaxed)
+                }
+                if w.stop.load(.Acquire) { .Some("detenido a medias") }
+                else if bad.count == 0u64 { .None }
+                else if bad.count == 1u64 { .Some(bad.first) }
+                else { .Some("${bad.count} elementos no se pudieron borrar; el primero, ${bad.first}") }
+            }
+        }
+    } catch {
+        std.os.Errno { code } => .Some(if code == std.os.ELOOP || code == std.os.ENOTDIR { "se llega por un enlace simbólico" } else { errno_text(code) })
+    }
+}

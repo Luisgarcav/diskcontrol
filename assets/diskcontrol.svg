@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <!-- La gota de Blood partida en piezas, como el mapa de la app. -->
+  <defs>
+    <clipPath id="gota"><path d="M239.6 87.5a20 20 0 0 1 32.8 0L369.8 236A136 136 0 1 1 142.2 236Z"/></clipPath>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="#0e0e0e"/>
+  <g clip-path="url(#gota)">
+    <rect x="96" y="60" width="320" height="198" fill="#dc1f3a"/>
+    <rect x="96" y="274" width="180" height="200" fill="#dc1f3a"/>
+    <rect x="292" y="274" width="140" height="84" fill="#ff5468"/>
+    <rect x="292" y="374" width="140" height="90" fill="#9c1a2e"/>
+  </g>
+</svg>

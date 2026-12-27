@@ -1,0 +1,11 @@
+Package {
+    name: "diskcontrol"
+    version: "0.1.0"
+    entry: "diskcontrol.main"
+    ffi: Ffi { symbols: [] }
+    deps: [
+        Dep { name: "disk", allow_ffi: true }
+        Dep { name: "ui", allow_ffi: true }
+        Dep { name: "ui.app", allow_ffi: true }
+    ]
+}

@@ -1,0 +1,112 @@
+namespace disk
+
+/// La carpeta fija de la prueba `name`. Las pruebas reescriben siempre los mismos archivos y no
+/// limpian al terminar, así repetirlas no acumula nada.
+priv fn test_dir(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = "/tmp/diskcontrol-pruebas/$name"
+    std.sys.Fs.make_dir_all(dir)?
+    dir
+}
+
+priv fn put(path: str, size: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let v: Vec<u8> = []
+    v.resize_u8(size, 7u8)
+    std.sys.Fs.write(path, v)?
+}
+
+priv fn sh(script: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, script)
+    let out = std.sys.Process.run_status(cmd)?
+    assert out.status is .Code { code: 0u8 }
+    out.stdout.trim()
+}
+
+priv fn scanned(root: str, count_hidden: bool) -> disk.Tree needs { std.os.Libc, std.sys.Fs, std.tasks.Tasks } {
+    let p = Progress.new()
+    match move scan(root, p, count_hidden) {
+        .Done { tree, .. } => tree
+        _ => { assert false; Tree.empty(root) }
+    }
+}
+
+test "el total coincide con du, enlaces duros incluidos" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let dir = test_dir("du")?
+        std.sys.Fs.make_dir_all("$dir/a/b/c")?
+        put("$dir/a/uno", 100_000u64)?
+        put("$dir/a/b/dos", 5_000u64)?
+        put("$dir/a/b/c/tres", 1u64)?
+        put("$dir/.oculto", 40_000u64)?
+        let _ = sh("cd $dir && ln -f a/uno a/b/uno-otra-vez && ln -f a/uno a/b/c/uno-y-otra && ln -sfn /usr enlace && ln -sfn . bucle")?
+        let t = scanned(dir, true)
+        let du = sh("du -s -B1 $dir | cut -f1")?
+        assert "${t.node(ROOT).disk}" == du
+        // Tres nombres, un solo archivo: se cuenta una vez pero los tres están en el árbol.
+        assert t.node(ROOT).apparent >= 145_001u64 && t.node(ROOT).apparent < 146_000u64
+        let linked = 0u64
+        for n in t.nodes { if n.has(F_LINK) { linked += 1u64 } }
+        assert linked == 2u64
+        // Los enlaces simbólicos ni se siguen ni crean carpetas.
+        assert t.dirs.len() == 4u64
+    }
+}
+
+test "lo oculto se puede dejar fuera sin volver a escanear" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let dir = test_dir("oculto")?
+        std.sys.Fs.make_dir_all("$dir/.cache/x")?
+        put("$dir/.cache/x/grande", 300_000u64)?
+        put("$dir/visible", 10_000u64)?
+        let t = scanned(dir, true)
+        let all = t.node(ROOT).apparent
+        assert all == 310_000u64
+        t.total_up(false)
+        assert t.node(ROOT).apparent == 10_000u64
+        assert t.ranked(ROOT, .Apparent).len() == 1u64
+        t.total_up(true)
+        assert t.node(ROOT).apparent == all
+        assert t.name(t.ranked(ROOT, .Apparent)[0].id) == ".cache"
+    }
+}
+
+test "rutas de ida y vuelta, con nombres que no son UTF-8" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let dir = test_dir("rutas")?
+        let _ = sh("mkdir -p '$dir/con espacio/ñandú' && touch '$dir/con espacio/ñandú/f' && touch \"$dir/$$(printf 'mal\\377o')\"")?
+        let t = scanned(dir, true)
+        assert t.node(ROOT).files == 2u32
+        for i in 0..t.nodes.len() {
+            let id = i.to_u32()
+            let path = t.path_bytes(id)
+            let back = t.find_path(path.view_of())
+            assert back is .Some(found) && found == id
+        }
+        assert t.find_path("$dir/no-existe") is .None
+        assert t.find_path("$dir-parecida") is .None
+    }
+}
+
+test "una carpeta sin permiso cuenta como error y no detiene el escaneo" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let dir = test_dir("permiso")?
+        let _ = sh("mkdir -p $dir/cerrada; chmod 755 $dir/cerrada; mkdir -p $dir/cerrada/dentro; chmod 000 $dir/cerrada")?
+        put("$dir/abierto", 20_000u64)?
+        let t = scanned(dir, true)
+        let _ = sh("chmod 755 $dir/cerrada")?
+        assert t.errors == 1u64
+        assert t.node(ROOT).apparent == 20_000u64
+        let .Some(c) = t.find_path("$dir/cerrada") else { assert false; return }
+        assert t.node(c).has(F_ERROR)
+    }
+}
+
+test "raíz que no existe y escaneo cancelado" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let p = Progress.new()
+        assert scan("/no/existe", p, true) is .Failed { .. }
+        p.cancel.store(true, .Release)
+        assert scan("/usr/share", p, true) is .Cancelled
+    }
+}

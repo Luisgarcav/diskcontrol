@@ -1,0 +1,6 @@
+/// `disk`: todo lo que diskcontrol sabe del disco, sin interfaz.
+Package {
+    name: "disk"
+    version: "0.1.0"
+    ffi: Ffi { symbols: ["statvfs"] }
+}

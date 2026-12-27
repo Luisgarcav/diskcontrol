@@ -1,0 +1,251 @@
+/// La imprenta: graba el mosaico en semitono, como los dibujos de blood-lang.org.
+///
+/// Se dibuja en una rejilla de puntos y se sube como imagen solo cuando cambia algo de lo que se
+/// ve. Los nombres y los contornos van aparte, encima, y no obligan a grabar otra vez.
+namespace diskcontrol
+
+/// Lado aproximado de un punto de la trama. El exacto cae en píxeles enteros; ver `dot_px`.
+priv const DOT: f32 = 1.5
+
+/// Orden en que se encienden los puntos de cada bloque de 8 por 8 (matriz de Bayer).
+priv const BAYER: [u8; 64] = [
+    0, 32, 8, 40, 2, 34, 10, 42, 48, 16, 56, 24, 50, 18, 58, 26,
+    12, 44, 4, 36, 14, 46, 6, 38, 60, 28, 52, 20, 62, 30, 54, 22,
+    3, 35, 11, 43, 1, 33, 9, 41, 51, 19, 59, 27, 49, 17, 57, 25,
+    15, 47, 7, 39, 13, 45, 5, 37, 63, 31, 55, 23, 61, 29, 53, 21,
+]
+
+/// Con qué trama se imprime una zona.
+@derive(Copy, Eq)
+enum Screen2 {
+    /// Color liso.
+    Flat
+    Dots
+    /// Rayado diagonal: lo que se puede recuperar.
+    Lines
+}
+
+/// Una zona de la lámina, en puntos de trama. `level` es cuánta tinta lleva arriba, de 0 a 256.
+@derive(Copy)
+struct Swatch {
+    x0: u32
+    y0: u32
+    x1: u32
+    y1: u32
+    ink: u32
+    ground: u32
+    level: u32
+    screen: Screen2
+    /// Primera fila en tinta entera, como el canto iluminado de los bloques de la portada.
+    lit: bool
+    seed: u32
+}
+
+/// La lámina subida a la ventana.
+@derive(Copy)
+struct Print {
+    image: ui.ImageId = ui.ImageId.none()
+    /// Huella de lo grabado: si no cambia, no se graba.
+    mark: u64 = 0u64
+    w: f32 = 0.0
+    h: f32 = 0.0
+}
+
+/// Píxeles por punto de trama en una pantalla de escala `scale`.
+fn dot_px(scale: f32) -> u32 { std.num.max(std.f32.round(DOT * scale).to_u32(), 1u32) }
+
+@inline
+fn scramble(x: u32, y: u32, seed: u32) -> u32 {
+    let h = x.wrapping_mul(0x9e3779b1u32) ^ y.wrapping_mul(0x85ebca77u32) ^ seed.wrapping_mul(0xc2b2ae3du32)
+    h = (h ^ (h >> 15u32)).wrapping_mul(0x2c1b3c6du32)
+    (h ^ (h >> 13u32)) & 255u32
+}
+
+/// Graba `s` en `px`, una rejilla de `w` columnas.
+priv fn engrave(mut px: Vec<u32>, w: u32, s: Swatch) {
+    if s.x1 <= s.x0 || s.y1 <= s.y0 { return }
+    let tall = s.y1 - s.y0
+    for y in s.y0..s.y1 {
+        let row = (y * w).to_u64()
+        if s.screen == .Flat || (s.lit && y == s.y0) {
+            let c = if s.screen == .Flat && !(s.lit && y == s.y0) { s.ground } else { s.ink }
+            for x in s.x0..s.x1 { px[row + x.to_u64()] = c }
+            continue
+        }
+        // Se apaga hacia abajo hasta quedarse en algo más de un tercio.
+        let base = s.level - (s.level * 160u32 / 256u32) * (y - s.y0) / tall
+        // Manchas alargadas: ruido interpolado entre los nudos de una malla de 16 por 5 puntos.
+        let gy = (y - s.y0) / 5u32
+        let ty = ((y - s.y0) % 5u32) * 51u32
+        let knot: u32 = 0xffffffffu32
+        let left: u32 = 0u32
+        let right: u32 = 0u32
+        for x in s.x0..s.x1 {
+            let gx = (x - s.x0) / 16u32
+            if gx != knot {
+                knot = gx
+                left = (scramble(gx, gy, s.seed) * (255u32 - ty) + scramble(gx, gy + 1u32, s.seed) * ty) >> 8u32
+                right = (scramble(gx + 1u32, gy, s.seed) * (255u32 - ty) + scramble(gx + 1u32, gy + 1u32, s.seed) * ty) >> 8u32
+            }
+            let tx = ((x - s.x0) % 16u32) * 16u32
+            let blot = (left * (256u32 - tx) + right * tx) >> 8u32
+            let amount = base * (150u32 + blot * 212u32 / 256u32) / 256u32
+            let bar = if s.screen == .Lines { ((x + y) % 6u32) * 42u32 + 10u32 } else { BAYER[((y & 7u32) * 8u32 + (x & 7u32)).to_u64()].to_u32() * 4u32 + 2u32 }
+            px[row + x.to_u64()] = if amount > bar { s.ink } else { s.ground }
+        }
+    }
+}
+
+/// Cuánto se apaga un nodo por el filtro, de 0 a 256.
+fn App.dim_of(a: App, id: u32) -> u32 {
+    let .Some(f) = a.filter else { return 0u32 }
+    let h = f.hits[id.to_u64()]
+    if h == disk.HIT_MATCH { 0u32 } else if h == disk.HIT_HOLDS { 130u32 } else { 215u32 }
+}
+
+fn App.ink_of(a: App, id: u32) -> u32 {
+    let n = a.tree.node(id)
+    if a.look == .Age { age_ink(disk.Age.of(n.mtime, a.now)) } else { kind_ink(n.kind()) }
+}
+
+/// ¿Se imprime `id` rayado? Solo cuenta la pieza más externa: las de dentro heredan.
+priv fn App.spare(a: App, id: u32) -> bool {
+    let at = id
+    loop {
+        let n = a.tree.node(at)
+        if n.reclaim() is .Some(_) { return true }
+        if at == a.at || at == disk.ROOT { return false }
+        at = n.parent
+    }
+}
+
+/// ¿Lleva piezas encima? Cada carpeta va seguida de lo que contiene.
+fn nested(tiles: Vec<disk.Tile>, ix: u64) -> bool { ix + 1u64 < tiles.len() && tiles[ix + 1u64].depth > tiles[ix].depth }
+
+/// Lo que hay que imprimir para `tiles`, de fuera adentro.
+fn App.swatches(a: App, tiles: Vec<disk.Tile>, cell: f32, w: u32, h: u32) -> Vec<Swatch> {
+    let out: Vec<Swatch> = Vec.with_capacity(tiles.len())
+    for i in 0..tiles.len() {
+        let t = tiles[i]
+        let others = t.kind is .Others { .. }
+        let framed = nested(tiles, i)
+        let marked = a.covered(t.node)
+        let dim = if others { if a.filter is .Some(_) { 215u32 } else { 0u32 } } else { a.dim_of(t.node) }
+        let ink = if marked { 0xff5468u32 } else { blend(a.ink_of(t.node), PAPER, dim) }
+        let ground = if marked { if framed { RED } else { MARKED } }
+            else if framed { blend(PAPER, ink, 26u32) }
+            else { blend(PAPER, ink, 20u32) }
+        let x0 = std.f32.round(t.rect.x / cell).to_u32()
+        let y0 = std.f32.round(t.rect.y / cell).to_u32()
+        out.push(Swatch {
+            x0, y0
+            x1: std.num.min(std.num.max(std.f32.round((t.rect.x + t.rect.w) / cell).to_u32(), x0 + 1u32), w)
+            y1: std.num.min(std.num.max(std.f32.round((t.rect.y + t.rect.h) / cell).to_u32(), y0 + 1u32), h)
+            ink, ground
+            level: if marked { 30u32 } else if others { 70u32 } else { 165u32 - dim * 90u32 / 256u32 }
+            screen: if framed { .Flat } else if a.spare(t.node) && !marked { .Lines } else { .Dots }
+            lit: t.rect.h > 6.0 && !others
+            seed: t.node
+        })
+    }
+    out
+}
+
+/// La rejilla de `w` por `h` puntos con todo `work` grabado, de fuera adentro.
+fn impress(work: Vec<Swatch>, w: u32, h: u32) -> Vec<u32> {
+    let px: Vec<u32> = std.Vec.filled(w.to_u64() * h.to_u64(), PAPER)
+    for s in work { engrave(mut px, w, s) }
+    px
+}
+
+@inline
+priv fn mix(mark: u64, v: u32) -> u64 { (mark ^ v.to_u64()).wrapping_mul(0x100000001b3u64) }
+
+/// Deja al día lo impreso que enseña la pantalla actual. `host` es la ventana; con 0 no hace nada.
+fn App.develop(mut a: App, host: u64, scale: f32) needs { ui.WindowHost } {
+    if host == 0u64 { return }
+    let dot = dot_px(scale)
+    let cell = dot.to_f32() / scale
+    if !a.ready {
+        if a.drop.is_none() { a.drop = upload(big_drop((DROP_W / cell).to_u32(), (DROP_H / cell).to_u32()), (DROP_W / cell).to_u32(), (DROP_H / cell).to_u32(), dot, host) }
+        return
+    }
+    if a.screen != .Explore { return }
+    let area = mosaic_area(a.win_w, a.win_h)
+    // Hacia abajo: que la imagen no se salga de su sitio.
+    let w = (area.w / cell).to_u32()
+    let h = (area.h / cell).to_u32()
+    if w == 0u32 || h == 0u32 { return }
+    let work = a.swatches(a.tiles, cell, w, h)
+    let mark = std.hash.fnv1a("lámina")
+    mark = mix(mix(mix(mark, w), h), dot)
+    for s in work {
+        mark = mix(mix(mix(mix(mark, s.x0), s.y0), s.x1), s.y1)
+        mark = mix(mix(mix(mark, s.ink), s.ground), s.level * 8u32 + (if s.lit { 4u32 } else { 0u32 }) + (match s.screen { .Flat => 0u32, .Dots => 1u32, .Lines => 2u32 }))
+    }
+    if mark == a.print.mark { return }
+    let image = upload(impress(work, w, h), w, h, dot, host)
+    let old = a.print.image
+    a.print = Print { image, mark, w: w.to_f32() * cell, h: h.to_f32() * cell }
+    if !old.is_none() { let _ = ui.WindowHost.release_image(host, old.raw.to_u64()) }
+}
+
+/// Medida de la gota de la pantalla de espera.
+const DROP_W: f32 = 264.0
+const DROP_H: f32 = 375.0
+
+/// Una gota con volumen: luz arriba a la izquierda, brillo blanco y sombra que se deshace en puntos.
+priv fn big_drop(w: u32, h: u32) -> Vec<u32> {
+    let px: Vec<u32> = std.Vec.filled(w.to_u64() * h.to_u64(), PAPER)
+    let fw = w.to_f32()
+    let fh = h.to_f32()
+    let r = fw * 0.5
+    let joint_y = (fh * 0.60).to_u32()
+    let joint_x = (fw * 0.58).to_u32()
+    let joint_y2 = (fh * 0.79).to_u32()
+    for y in 0..h {
+        let half = drop_half((y.to_f32() + 0.5) / fh, fw, fh)
+        for x in 0..w {
+            let dx = x.to_f32() + 0.5 - r
+            if dx.abs() > half { continue }
+            // Las juntas del mosaico, como en la marca.
+            if y == joint_y || y == joint_y + 1u32 || (y > joint_y && (x == joint_x || x == joint_x + 1u32)) || (x > joint_x && (y == joint_y2 || y == joint_y2 + 1u32)) { continue }
+            let nx = dx / std.f32.max(half, 1.0)
+            let ny = (y.to_f32() - (fh - r)) / r
+            // Distancia al punto de luz, que está algo a la izquierda y por encima del centro.
+            let lx = nx + 0.38
+            let ly = std.f32.max(ny, -1.4) + 0.30
+            let far = std.f32.sqrt(lx * lx + ly * ly * 0.55)
+            let rim = 1.0 - nx * nx
+            let light = std.f32.max(1.12 - far * 0.78, 0.0) * (0.45 + 0.55 * rim)
+            let bar = (BAYER[((y & 7u32) * 8u32 + (x & 7u32)).to_u64()].to_f32() + 0.5) / 64.0
+            let shine = std.f32.max(1.0 - far * 5.0, 0.0) * 1.15
+            let glow = std.f32.max(1.0 - far * 1.9, 0.0)
+            px[(y * w + x).to_u64()] = if shine > bar { 0xfff3ecu32 } else if glow > bar { 0xff6b7eu32 } else if light > bar { RED } else { 0x1c0a0du32 }
+        }
+    }
+    px
+}
+
+/// Amplía la rejilla a `dot` píxeles por punto y la sube. Así la pantalla no la suaviza.
+priv fn upload(px: Vec<u32>, w: u32, h: u32, dot: u32, host: u64) -> ui.ImageId needs { ui.WindowHost } {
+    let stride = w.to_u64() * dot.to_u64() * 4u64
+    let bytes: Vec<u8> = []
+    bytes.resize_u8(stride * h.to_u64() * dot.to_u64(), 255u8)
+    for y in 0..h.to_u64() {
+        let top = y * dot.to_u64() * stride
+        let at = top
+        for x in 0..w.to_u64() {
+            let c = px[y * w.to_u64() + x]
+            // Bytes en el orden R, G, B, A.
+            let word = 0xff000000u32 | ((c & 255u32) << 16u32) | (c & 0xff00u32) | ((c >> 16u32) & 255u32)
+            for _ in 0..dot {
+                bytes.put_u32_le(at, word)
+                at += 4u64
+            }
+        }
+        for k in 1..dot.to_u64() { bytes.copy_within(top + k * stride, top, stride) }
+    }
+    let id = ui.WindowHost.image(host, 0u64, bytes, w.to_u64() * dot.to_u64(), h.to_u64() * dot.to_u64())
+    ui.ImageId { raw: id.to_u32() }
+}

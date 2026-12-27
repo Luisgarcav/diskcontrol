@@ -1,0 +1,124 @@
+namespace disk
+
+/// Las pruebas del borrado definitivo usan este borrador: anota lo que se borraría y no borra nada.
+priv shareable service EraserLog { fn lines() -> Vec<str>; }
+
+priv fn empty_log() -> std.sync.Mutex<Vec<str>> { std.sync.Mutex.new<Vec<str>>([]) }
+
+priv layer FakeEraser: disk.Eraser, EraserLog {
+    let log: std.sync.Mutex<Vec<str>> = empty_log()
+
+    fn unlink(_dir: std.os.DirFd, name: [u8]) fails { std.os.Errno } {
+        let line = "unlink ${std.text.from_utf8_lossy(name)}"
+        log.with(|mut v: Vec<str>| -> () { v.push(line.clone()) })
+    }
+    fn rmdir(_dir: std.os.DirFd, name: [u8]) fails { std.os.Errno } {
+        let line = "rmdir ${std.text.from_utf8_lossy(name)}"
+        log.with(|mut v: Vec<str>| -> () { v.push(line.clone()) })
+    }
+    fn lines() -> Vec<str> { log.with(|mut v: Vec<str>| -> Vec<str> { v.clone() }) }
+}
+
+priv fn fence_for(root: str) -> disk.Fence {
+    Fence { root: root.clone(), home: "/home/ana", trash: "/home/ana/.local/share/Trash" }
+}
+
+priv const MOUNTS: str = "28 1 0:33 /@ / rw - btrfs /dev/sda1 rw\n61 28 0:33 /@home /home rw - btrfs /dev/sda1 rw\n70 61 0:90 / /home/ana/nube rw - fuse nube rw\n"
+
+test "refusal protege la raíz, la carpeta personal, el sistema y los montajes" {
+    let m = parse_mounts(MOUNTS)
+    let all = fence_for("/")
+    for p in [
+        "/", "/home", "/home/ana", "/usr", "/usr/share/doc", "/var", "/var/lib/pacman", "/etc/fstab", "/nix",
+        "/home/ana/nube", "/home/linuxbrew", "/boot", "relativa/x", "", "/home/ana/../otro", "/home/ana//x", "/home/ana/x/", "/home/ana/./x",
+    ] { assert refusal(p, all, m) is .Some(_) }
+    for p in ["/home/ana/x", "/home/ana/.cache", "/home/otra", "/opt/juego", "/var/cache/algo", "/home/ana/etc", "/usrlocal"] {
+        assert refusal(p, all, m) is .None
+    }
+}
+
+test "refusal no deja salir de lo escaneado" {
+    let m = parse_mounts(MOUNTS)
+    let f = fence_for("/home/ana/proyectos")
+    assert refusal("/home/ana/proyectos", f, m) is .Some(_)
+    assert refusal("/home/ana/proyectos-viejos", f, m) is .Some(_)
+    assert refusal("/home/ana/otro", f, m) is .Some(_)
+    assert refusal("/home/ana/proyectos/a", f, m) is .None
+}
+
+test "la papelera no se manda a la papelera" {
+    let f = fence_for("/home/ana")
+    assert trash_refusal("/home/ana/.local/share/Trash/files/x", f) is .Some(_)
+    assert trash_refusal("/home/ana/.local", f) is .Some(_)
+    assert trash_refusal("/home/ana/.cache", f) is .None
+}
+
+test "borrado definitivo: recorre todo, no sigue enlaces y vacía antes de quitar" {
+    provide { std.sys.Host, std.os.Libc, FakeEraser } {
+        let dir = test_dir("definitivo")?
+        std.sys.Fs.make_dir_all("$dir/fuera")?
+        put("$dir/fuera/intocable", 10u64)?
+        std.sys.Fs.make_dir_all("$dir/blanco/sub")?
+        put("$dir/blanco/uno", 10u64)?
+        put("$dir/blanco/sub/dos", 10u64)?
+        let _ = sh("ln -sfn ../fuera $dir/blanco/enlace")?
+        let f = fence_for(dir)
+        let .Ok(t) = identify("$dir/blanco") else { assert false; return }
+        assert t.is_dir
+        let w = Work.new()
+        assert remove(t, .Forever, f, "", w) == .None
+        let got = EraserLog.lines()
+        assert got.len() == 5u64
+        assert got.contains("unlink uno") && got.contains("unlink dos") && got.contains("unlink enlace")
+        assert !got.contains("unlink intocable")
+        // La carpeta marcada es lo último, y cada una va después de lo que tenía dentro.
+        assert got[4] == "rmdir blanco"
+        let .Some(dos) = got.find_index({ x => x == "unlink dos" }) else { assert false; return }
+        let .Some(sub) = got.find_index({ x => x == "rmdir sub" }) else { assert false; return }
+        assert dos < sub
+        assert w.done.load(.Relaxed) == 5u64
+        // El borrador era falso: todo sigue en su sitio.
+        assert std.sys.Fs.exists("$dir/blanco/sub/dos")?
+    }
+}
+
+test "nada se borra si cambió, si llega por un enlace o si se detiene" {
+    provide { std.sys.Host, std.os.Libc, FakeEraser } {
+        let dir = test_dir("cambios")?
+        std.sys.Fs.make_dir_all("$dir/real/dentro")?
+        put("$dir/real/dentro/x", 10u64)?
+        let _ = sh("ln -sfn real $dir/atajo")?
+        let f = fence_for(dir)
+        let w = Work.new()
+        assert identify("$dir/atajo/dentro") is .Err(_)
+        let .Ok(t) = identify("$dir/real/dentro") else { assert false; return }
+        let other = Target { ino: t.ino + 1u64, path: t.path.clone(), dev: t.dev, is_dir: true }
+        assert remove(other, .Forever, f, "", w) is .Some(_)
+        let via = Target { path: "$dir/atajo/dentro", dev: t.dev, ino: t.ino, is_dir: true }
+        assert remove(via, .Forever, f, "", w) is .Some(_)
+        w.stop.store(true, .Release)
+        assert remove(t, .Forever, f, "", w) is .Some(_)
+        assert EraserLog.lines().len() == 0u64
+    }
+}
+
+test "la papelera guarda el archivo y una ficha para restaurarlo" {
+    provide { std.sys.Host, std.os.Libc, FakeEraser } {
+        let dir = test_dir("papelera")?
+        std.sys.Fs.make_dir_all("$dir/casa")?
+        put("$dir/casa/con espacio ñ", 10u64)?
+        let trash = "$dir/Trash"
+        let f = Fence { root: "$dir/casa", home: "/home/ana", trash: trash.clone() }
+        let .Ok(t) = identify("$dir/casa/con espacio ñ") else { assert false; return }
+        assert !t.is_dir
+        let w = Work.new()
+        assert remove(t, .Trash, f, "2026-01-02T03:04:05", w) == .None
+        assert !std.sys.Fs.exists("$dir/casa/con espacio ñ")?
+        assert std.sys.Fs.exists("$trash/files/con espacio ñ")?
+        let info = std.sys.Fs.read_text("$trash/info/con espacio ñ.trashinfo")?
+        assert info.starts_with("[Trash Info]\nPath=")
+        assert info.contains("/casa/con%20espacio%20%C3%B1\n")
+        // El borrador no se usa: mover a la papelera nunca borra.
+        assert EraserLog.lines().len() == 0u64
+    }
+}

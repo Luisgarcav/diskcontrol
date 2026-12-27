@@ -1,0 +1,8 @@
+# Lo comparten los demás scripts: Blood no está en el PATH por omisión y la interfaz necesita
+# compilarse con el envoltorio de clang que conoce vendor/wgpu-native.
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+export PATH="$HOME/.blood/bin:$PATH" BLOOD_CC="$PWD/scripts/cc"
+if [ ! -d pkg/ui ] || [ ! -d vendor/wgpu-native ]; then
+    echo "Faltan dependencias: ejecuta primero scripts/setup" >&2
+    exit 1
+fi

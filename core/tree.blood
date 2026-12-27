@@ -1,0 +1,210 @@
+/// El árbol escaneado: arreglos planos, sin un objeto por archivo.
+///
+/// Los hijos de una carpeta ocupan un tramo contiguo de `nodes`, así que basta con `first` y
+/// `count`. `dirs` guarda las carpetas de modo que cada una aparece después de su madre: de
+/// principio a fin se baja por el árbol, y al revés se suman los totales.
+namespace disk
+
+pub const ROOT: u32 = 0u32
+
+pub const F_DIR: u8 = 1u8
+pub const F_HIDDEN: u8 = 2u8
+/// Otro enlace duro ya cuenta este archivo.
+pub const F_LINK: u8 = 4u8
+/// La carpeta no se pudo leer entera.
+pub const F_ERROR: u8 = 8u8
+/// Otro sistema de archivos, o una instantánea: se muestra pero no se recorre.
+pub const F_OTHER_FS: u8 = 16u8
+/// Ya no está en el disco: se borró desde aquí.
+pub const F_GONE: u8 = 32u8
+
+@derive(Copy)
+pub struct Node {
+    /// Bytes ocupados. En una carpeta, el total de lo que contiene.
+    pub disk: u64
+    /// Bytes de contenido, sin contar cómo se guardan.
+    pub apparent: u64
+    /// Última escritura; en una carpeta, la más reciente de lo que contiene.
+    pub mtime: i64
+    pub files: u32
+    pub name_off: u32
+    pub parent: u32
+    pub first: u32
+    pub count: u32
+    pub name_len: u16
+    pub flags: u8
+    /// Tipo y motivo de recuperación, empaquetados por `classify`.
+    pub class: u8 = 8u8
+}
+
+@inline pub fn Node.is_dir(n: disk.Node) -> bool { (n.flags & F_DIR) != 0u8 }
+@inline pub fn Node.hidden(n: disk.Node) -> bool { (n.flags & F_HIDDEN) != 0u8 }
+@inline pub fn Node.has(n: disk.Node, flag: u8) -> bool { (n.flags & flag) != 0u8 }
+
+/// Una carpeta del árbol y lo que ocupa ella misma, sin sus hijos.
+@derive(Copy)
+pub struct DirRow { pub node: u32, pub own_disk: u64, pub own_mtime: i64 }
+
+pub struct Tree {
+    /// Ruta absoluta de la raíz, sin barra final (salvo `/`).
+    pub root: str
+    pub nodes: Vec<disk.Node>
+    pub names: std.bytes.Bytes
+    pub dirs: Vec<disk.DirRow>
+    pub hidden_counted: bool = true
+    pub errors: u64 = 0u64
+    pub elapsed_ms: u64 = 0u64
+}
+
+pub fn Tree.empty(root: str) -> disk.Tree {
+    let nodes: Vec<Node> = [Node { disk: 0u64, apparent: 0u64, mtime: 0i64, files: 0u32, name_off: 0u32, parent: ROOT, first: 0u32, count: 0u32, name_len: 0u16, flags: F_DIR }]
+    Tree { root: root.clone(), nodes, names: std.bytes.Bytes.new(), dirs: [DirRow { node: ROOT, own_disk: 0u64, own_mtime: 0i64 }] }
+}
+
+@inline pub fn Tree.node(t: disk.Tree, id: u32) -> disk.Node { t.nodes[id.to_u64()] }
+
+pub fn Tree.name_bytes(t: disk.Tree, id: u32) -> [u8] {
+    let n = t.node(id)
+    let from = n.name_off.to_u64()
+    t.names.view_range(from, from + n.name_len.to_u64())
+}
+
+/// Nombre para mostrar. El de la raíz es su ruta.
+pub fn Tree.name(t: disk.Tree, id: u32) -> str {
+    if id == ROOT { return t.root.clone() }
+    std.text.from_utf8_lossy(t.name_bytes(id))
+}
+
+/// Ruta absoluta con los bytes exactos del disco.
+pub fn Tree.path_bytes(t: disk.Tree, id: u32) -> std.bytes.Bytes {
+    let chain: Vec<u32> = []
+    let at = id
+    while at != ROOT {
+        chain.push(at)
+        at = t.node(at).parent
+    }
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str(t.root)
+    for i in 0..chain.len() {
+        if out.len() > 0u64 && out.byte(out.len() - 1u64) != '/' { out.push_byte('/') }
+        out.push_bytes(t.name_bytes(chain[chain.len() - 1u64 - i]))
+    }
+    out
+}
+
+pub fn Tree.path(t: disk.Tree, id: u32) -> str {
+    t.path_bytes(id).into_str_lossy()
+}
+
+/// El hijo directo de `dir` que se llama exactamente `name`.
+pub fn Tree.child_named(t: disk.Tree, dir: u32, name: [u8]) -> Option<u32> {
+    let d = t.node(dir)
+    for i in d.first..d.first + d.count {
+        if !t.node(i).has(F_GONE) && std.bytes.eq(t.name_bytes(i), name) { return .Some(i) }
+    }
+    .None
+}
+
+/// El nodo de la ruta absoluta `path`, si está en el árbol.
+pub fn Tree.find_path(t: disk.Tree, path: [u8]) -> Option<u32> {
+    let root: [u8] = t.root
+    if !std.bytes.starts_with(path, root) { return .None }
+    let at = root.len
+    if t.root != "/" && path.len > at && path[at] != '/' { return .None }
+    let cur = ROOT
+    while at < path.len {
+        while at < path.len && path[at] == '/' { at += 1u64 }
+        if at >= path.len { break }
+        let end = std.bytes.find_byte(path, at, path.len, '/')
+        let .Some(next) = t.child_named(cur, path[at..end]) else { return .None }
+        cur = next
+        at = end
+    }
+    .Some(cur)
+}
+
+/// `inner` es `outer` o está dentro.
+pub fn Tree.is_inside(t: disk.Tree, inner: u32, outer: u32) -> bool {
+    let at = inner
+    loop {
+        if at == outer { return true }
+        if at == ROOT { return false }
+        at = t.node(at).parent
+    }
+}
+
+/// Recalcula los totales de todas las carpetas, contando o no lo oculto.
+pub fn Tree.total_up(mut t: disk.Tree, count_hidden: bool) {
+    t.hidden_counted = count_hidden
+    let i = t.dirs.len()
+    while i > 0u64 {
+        i -= 1u64
+        let row = t.dirs[i]
+        let at = row.node.to_u64()
+        let d = t.nodes[at]
+        let total: u64 = row.own_disk
+        let apparent: u64 = 0
+        let files: u32 = 0
+        let newest = row.own_mtime
+        for c in d.first..d.first + d.count {
+            let n = t.nodes[c.to_u64()]
+            if n.has(F_GONE) || (!count_hidden && n.hidden()) { continue }
+            total += n.disk
+            apparent += n.apparent
+            files += n.files
+            if n.mtime > newest { newest = n.mtime }
+        }
+        d.disk = total
+        d.apparent = apparent
+        d.files = files
+        d.mtime = newest
+        t.nodes[at] = d
+    }
+}
+
+/// Quita `id` y todo lo que contiene. Los totales se recalculan aparte, con `total_up`, para que
+/// quitar varios cueste una sola pasada.
+pub fn Tree.forget(mut t: disk.Tree, id: u32) {
+    let todo: Vec<u32> = [id]
+    let i: u64 = 0
+    while i < todo.len() {
+        let at = todo[i]
+        i += 1u64
+        let n = t.nodes[at.to_u64()]
+        n.flags = n.flags | F_GONE
+        t.nodes[at.to_u64()] = n
+        for c in n.first..n.first + n.count { todo.push(c) }
+    }
+}
+
+/// Lo que mide el área de una pieza.
+@derive(Copy, Eq)
+pub enum Metric { Disk, Apparent, Files }
+
+@inline pub fn Node.weight(n: disk.Node, m: disk.Metric) -> u64 {
+    match m {
+        .Disk => n.disk
+        .Apparent => n.apparent
+        .Files => n.files.to_u64()
+    }
+}
+
+@derive(Copy)
+pub struct Ranked { pub id: u32, pub weight: u64 }
+
+/// Los hijos visibles de `dir`, de mayor a menor. A igual peso manda el nombre, para que el
+/// orden no cambie entre escaneos.
+pub fn Tree.ranked(t: disk.Tree, dir: u32, m: disk.Metric) -> Vec<disk.Ranked> {
+    let d = t.node(dir)
+    let out: Vec<Ranked> = Vec.with_capacity(d.count.to_u64())
+    for i in d.first..d.first + d.count {
+        let n = t.node(i)
+        if n.has(F_GONE) || (!t.hidden_counted && n.hidden()) { continue }
+        let w = n.weight(m)
+        if w > 0u64 { out.push(Ranked { id: i, weight: w }) }
+    }
+    out.sort_unstable_by { a, b =>
+        if a.weight != b.weight { b.weight.cmp(a.weight) } else { std.bytes.cmp(t.name_bytes(a.id), t.name_bytes(b.id)) }
+    }
+    out
+}

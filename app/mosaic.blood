@@ -1,0 +1,166 @@
+/// El mosaico: la lámina impresa (`print.blood`), los rótulos y los contornos.
+namespace diskcontrol
+
+const TOP_H: f32 = 112.0
+const FOOT_H: f32 = 32.0
+const PANEL_W: f32 = 322.0
+const EDGE: f32 = 20.0
+
+/// Rótulos como mucho; más no se leen y cuestan.
+priv const MAX_LABELS: u64 = 150u64
+
+/// Lo que ocupa el mosaico en una ventana de `w` por `h`.
+fn mosaic_area(w: f32, h: f32) -> disk.Rect {
+    disk.Rect { x: 0.0, y: 0.0, w: std.f32.max(w - PANEL_W - EDGE * 2.0 - 24.0, 0.0), h: std.f32.max(h - TOP_H - FOOT_H, 0.0) }
+}
+
+/// Cuántos bytes de `text` caben en `room` puntos, contando «…». `None` si cabe entero.
+priv fn room_for(mut v: ui.View<Msg>, text: str, font: ui.Font, room: f32) -> Option<u64> {
+    let full = v.measure_text(text, font)
+    // El margen cubre el redondeo entre medir y componer: sin él la última letra salta de línea.
+    if full <= room - 2.0 { return .None }
+    .Some((std.f32.max(room - 14.0, 0.0) / full * text.len().to_f32()).to_u64())
+}
+
+/// `text` recortado con «…» para que quepa en `room` puntos.
+fn fit(mut v: ui.View<Msg>, text: str, font: ui.Font, room: f32) -> str {
+    let .Some(keep) = room_for(mut v, text, font, room) else { return text.clone() }
+    let to = std.text.floor_char_boundary(text, keep)
+    // Las letras no miden lo mismo: se corrige hasta que quepa.
+    while to > 0u64 && v.measure_text(text[0..to], font) > room - 12.0 { to = std.text.floor_char_boundary(text, to - std.num.min(to, 2u64)) }
+    if to == 0u64 { "" } else { "${text[0..to]}…" }
+}
+
+/// Igual, pero conserva el final: en una ruta es lo que distingue.
+fn fit_end(mut v: ui.View<Msg>, text: str, font: ui.Font, room: f32) -> str {
+    let .Some(keep) = room_for(mut v, text, font, room) else { return text.clone() }
+    let from = std.text.floor_char_boundary(text, text.len() - std.num.min(keep, text.len()))
+    while from < text.len() && v.measure_text(text[from..text.len()], font) > room - 12.0 {
+        from += 1u64
+        while from < text.len() && !std.text.is_char_boundary(text, from) { from += 1u64 }
+    }
+    "…${text[from..text.len()]}"
+}
+
+/// Un nombre de archivo sin caracteres de control, que romperían la línea.
+fn shown_name(t: disk.Tree, id: u32) -> str {
+    let raw = t.name(id)
+    let bytes: [u8] = raw
+    let clean = true
+    for b in bytes { if b < 32u8 || b == 127u8 { clean = false } }
+    if clean { return raw }
+    let out = std.bytes.Bytes.new()
+    for b in bytes { out.push_byte(if b < 32u8 || b == 127u8 { '?' } else { b }) }
+    out.into_str_lossy()
+}
+
+priv fn ui_rect(r: disk.Rect) -> ui.Rect { ui.Rect.new(r.x, r.y, r.w, r.h) }
+
+/// Sin lámina todavía (la ventana está cambiando de medida): las mismas piezas en liso.
+priv fn paint_plain(a: App, tiles: Vec<disk.Tile>, mut v: ui.View<Msg>) {
+    for t in tiles {
+        let fill = if a.covered(t.node) { RED } else { blend(PAPER, a.ink_of(t.node), if t.header > 0.0 { 26u32 } else { 80u32 }) }
+        let _ = v.paint_rect(ui.PaintRect { at: ui_rect(t.rect), fill: tone(fill) })
+    }
+}
+
+/// De fuera adentro: si no hay rótulos para todas, faltan los de las piezas más hondas.
+priv fn paint_labels(a: App, tiles: Vec<disk.Tile>, mut v: ui.View<Msg>) {
+    let left = MAX_LABELS
+    for level in 0..a.depth { paint_level(a, tiles, level, mut left, mut v) }
+}
+
+priv fn paint_level(a: App, tiles: Vec<disk.Tile>, level: u8, mut left: u64, mut v: ui.View<Msg>) {
+    for i in 0..tiles.len() {
+        if left == 0u64 { return }
+        let t = tiles[i]
+        if t.depth != level { continue }
+        let r = t.rect
+        if r.w < 58.0 || r.h < 20.0 { continue }
+        let framed = nested(tiles, i)
+        // Sin cabecera y con piezas encima: su nombre las taparía.
+        if framed && t.header == 0.0 { continue }
+        left -= 1u64
+        let others = t.kind is .Others { .. }
+        let marked = a.covered(t.node)
+        let top = t.depth == 0u8
+        let font = ui.Font.sized(if top { 12.0 } else { 11.0 }, if top || marked { F_BOLD } else { F_TEXT })
+        let small = ui.Font.sized(11.0, F_TEXT)
+        let dim = if others { if a.filter is .Some(_) { 215u32 } else { 90u32 } } else { a.dim_of(t.node) }
+        let ink = tone(if marked { PAPER } else { blend(if top { 0xffffffu32 } else { 0xdcdad5u32 }, PAPER, dim * 3u32 / 4u32) })
+        let faint = tone(if marked { 0x2c050cu32 } else { blend(INK_SOFT, PAPER, dim * 3u32 / 4u32) })
+        let size = a.weight_text(t.weight)
+        let size_w = v.measure_text(size, small)
+        let name = if t.kind is .Others { count } { "$count más" } else { shown_name(a.tree, t.node) }
+        if framed {
+            // Nombre a la izquierda y tamaño a la derecha, sobre la cabecera lisa.
+            let beside = r.w > size_w + 84.0
+            let room = r.w - 14.0 - (if beside { size_w + 10.0 } else { 0.0 })
+            let y = r.y + (t.header - 15.0) * 0.5 + 0.5
+            let _ = v.paint_text(fit(mut v, name, font, room), ui.PaintText { at: ui.Rect.new(r.x + 7.0, y, room + 4.0, 15.0), color: ink, font })
+            if beside { let _ = v.paint_text(size, ui.PaintText { at: ui.Rect.new(r.x + r.w - 7.0 - size_w, y, size_w + 2.0, 15.0), color: faint, font: small }) }
+            continue
+        }
+        // Sobre la trama el texto no se lee: se le abre un hueco del tamaño justo.
+        let text = fit(mut v, name, font, r.w - 14.0)
+        if text == "" { continue }
+        let two = r.h >= 44.0 && size_w <= r.w - 14.0
+        let text_w = v.measure_text(text, font)
+        let hole = ui.Rect.new(r.x + 1.5, r.y + 3.0, std.f32.min((if two { std.f32.max(text_w, size_w) } else { text_w }) + 12.0, r.w - 3.0), if two { 33.0 } else { std.f32.min(18.0, r.h - 4.0) })
+        let _ = v.paint_rect(ui.PaintRect { at: hole, fill: tone(if marked { MARKED } else { PAPER }) })
+        let _ = v.paint_text(text, ui.PaintText { at: ui.Rect.new(r.x + 7.0, r.y + 4.5, r.w - 10.0, 15.0), color: ink, font })
+        if two { let _ = v.paint_text(size, ui.PaintText { at: ui.Rect.new(r.x + 7.0, r.y + 19.0, size_w + 2.0, 15.0), color: faint, font: small }) }
+    }
+}
+
+priv fn paint_outline(r: disk.Rect, color: ui.Color, width: f32, mut v: ui.View<Msg>) {
+    let _ = v.paint_rect(ui.PaintRect { at: ui_rect(r), fill: ui.Color.clear(), border_w: width, border_color: color })
+}
+
+/// Contornos de lo señalado y lo elegido, por encima de todo.
+priv fn paint_marks(a: App, tiles: Vec<disk.Tile>, fresh: bool, mut v: ui.View<Msg>) {
+    if fresh && a.hover is .Some(h) {
+        if h < tiles.len() { paint_outline(tiles[h].rect, tone(INK).with_alpha(0.7), 1.0, mut v) }
+    }
+    let .Some(p) = a.picked else { return }
+    for t in tiles {
+        if t.node != p || t.kind is .Others { .. } { continue }
+        // Un filo negro separa el blanco de la trama clara.
+        paint_outline(disk.Rect { x: t.rect.x - 1.0, y: t.rect.y - 1.0, w: t.rect.w + 2.0, h: t.rect.h + 2.0 }, tone(PAPER), 4.0, mut v)
+        paint_outline(t.rect, tone(0xffffffu32), 2.0, mut v)
+    }
+}
+
+priv fn paint_all(a: App, tiles: Vec<disk.Tile>, area: disk.Rect, fresh: bool, mut v: ui.View<Msg>) {
+    v.stack("mosaico", ui.Box { w: .Fixed { pt: area.w }, h: .Fixed { pt: area.h } }) { mut v =>
+        // El nombre cambia con la imagen: sin eso la ventana cree que no hay nada nuevo que pintar.
+        if fresh && !a.print.image.is_none() { v.image("lamina${a.print.image.raw}", ui.Size { w: a.print.w, h: a.print.h }, a.print.image) }
+        else { v.stack("fondos", ui.Box.fill()) { mut v => paint_plain(a, tiles, mut v) } }
+        v.stack("rotulos", ui.Box.fill()) { mut v => paint_labels(a, tiles, mut v) }
+        v.stack("bordes", ui.Box.fill()) { mut v => paint_marks(a, tiles, fresh, mut v) }
+    }
+    v.on_input { move e =>
+        let at = disk.tile_at(tiles, e.x, e.y)
+        let when = e.time_ns
+        let ctrl = e.mods.cmd
+        match move e.kind {
+            .Move => if at == a.hover { .Pass } else { .Send(.Hover { ix: at }) }
+            .Leave => if a.hover is .None { .Pass } else { .Send(.Hover { ix: .None }) }
+            // En Linux `pkg/ui` solo entrega el botón izquierdo: para marcar hace falta ctrl.
+            .Down { button, clicks } => if button != .Left { .Pass }
+                else if ctrl { if at is .Some(i) { .Send(.MarkTile { ix: i }) } else { .Take } }
+                else { .Send(.Click { ix: at, twice: clicks == 2u32 }) }
+            .Wheel { dy, .. } => if dy.abs() < 1.0 { .Take } else { .Send(.Wheel { ix: at, into: dy < 0.0, at_ns: when }) }
+            _ => .Pass
+        }
+    }
+}
+
+/// El mosaico de la carpeta actual.
+fn mosaic(a: App, mut v: ui.View<Msg>) {
+    let vp = v.vp()
+    let area = mosaic_area(vp.w, vp.h)
+    // Entre que cambia el tamaño y llega el aviso, las piezas guardadas son de otra medida.
+    if vp.w == a.win_w && vp.h == a.win_h { paint_all(a, a.tiles, area, true, mut v) }
+    else { paint_all(a, a.lay(area), area, false, mut v) }
+}

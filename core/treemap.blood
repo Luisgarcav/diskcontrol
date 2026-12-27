@@ -1,0 +1,156 @@
+/// Mosaico *squarified*: cada carpeta es un rectángulo y sus hijos lo llenan sin salirse.
+namespace disk
+
+@derive(Copy, Eq)
+pub struct Rect { pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
+
+pub fn Rect.area(r: disk.Rect) -> f32 { r.w * r.h }
+pub fn Rect.holds(r: disk.Rect, x: f32, y: f32) -> bool { x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h }
+
+pub fn Rect.inset(r: disk.Rect, by: f32) -> disk.Rect {
+    Rect { x: r.x + by, y: r.y + by, w: std.f32.max(r.w - 2.0 * by, 0.0), h: std.f32.max(r.h - 2.0 * by, 0.0) }
+}
+
+@derive(Copy, Eq)
+pub enum TileKind {
+    Dir
+    File
+    /// Los hijos que no caben por separado, juntos.
+    Others { count: u64 }
+}
+
+@derive(Copy)
+pub struct Tile {
+    /// El nodo; en `Others`, la carpeta que los contiene.
+    pub node: u32
+    pub rect: disk.Rect
+    pub weight: u64
+    /// Altura de la cabecera con el nombre. Cero si no cabe.
+    pub header: f32
+    pub depth: u8
+    pub kind: disk.TileKind
+}
+
+@derive(Copy)
+pub struct LayoutOptions {
+    pub max_depth: u8 = 4u8
+    pub gap: f32 = 1.0
+    pub gap_outer: f32 = 3.0
+    pub min_tile: f32 = 5.0
+    pub max_children: u64 = 96u64
+    pub header: f32 = 20.0
+    pub header_inner: f32 = 15.0
+}
+
+/// Ancho mínimo para que una cabecera sirva de algo.
+priv const HEADER_MIN_W: f32 = 44.0
+
+/// La peor proporción de una fila de áreas `sum`, entre `max` y `min`, sobre un lado `side`.
+@inline
+priv fn worst(sum: f32, max: f32, min: f32, side: f32) -> f32 {
+    let s2 = sum * sum
+    let l2 = side * side
+    std.f32.max(l2 * max / s2, s2 / (l2 * min))
+}
+
+/// Reparte `area` entre `weights`, que vienen de mayor a menor. Devuelve un rectángulo por peso.
+pub fn squarify(weights: Vec<u64>, area: disk.Rect) -> Vec<disk.Rect> {
+    let out: Vec<Rect> = Vec.with_capacity(weights.len())
+    let total: f64 = 0.0
+    for w in weights { total += w.to_f64() }
+    if total <= 0.0 || area.w <= 0.0 || area.h <= 0.0 {
+        for _ in weights { out.push(Rect { x: area.x, y: area.y, w: 0.0, h: 0.0 }) }
+        return out
+    }
+    let scale = area.w.to_f64() * area.h.to_f64() / total
+    let free = area
+    let i: u64 = 0
+    while i < weights.len() {
+        let side = std.f32.min(free.w, free.h)
+        if side <= 0.0 {
+            out.push(Rect { x: free.x, y: free.y, w: 0.0, h: 0.0 })
+            i += 1u64
+            continue
+        }
+        let first = (weights[i].to_f64() * scale).to_f32()
+        let sum = first
+        let min = first
+        let ratio = worst(sum, first, min, side)
+        let end = i + 1u64
+        while end < weights.len() {
+            let a = (weights[end].to_f64() * scale).to_f32()
+            let next = worst(sum + a, first, a, side)
+            // Comparación al revés para que un NaN cierre la fila en vez de alargarla.
+            if !(next <= ratio) { break }
+            sum += a
+            min = a
+            ratio = next
+            end += 1u64
+        }
+        // La última fila se queda con todo el espacio, así el redondeo no deja huecos.
+        let last = end == weights.len()
+        let thick = if last { std.f32.max(free.w, free.h) } else { std.f32.min(sum / side, std.f32.max(free.w, free.h)) }
+        let along: f32 = 0.0
+        for k in i..end {
+            let part = if sum > 0.0 { side * ((weights[k].to_f64() * scale).to_f32() / sum) } else { 0.0 }
+            let len = if k + 1u64 == end { std.f32.max(side - along, 0.0) } else { std.f32.min(part, side - along) }
+            if free.w >= free.h { out.push(Rect { x: free.x, y: free.y + along, w: thick, h: len }) }
+            else { out.push(Rect { x: free.x + along, y: free.y, w: len, h: thick }) }
+            along += len
+        }
+        if free.w >= free.h { free = Rect { x: free.x + thick, w: std.f32.max(free.w - thick, 0.0), ..free } }
+        else { free = Rect { y: free.y + thick, h: std.f32.max(free.h - thick, 0.0), ..free } }
+        i = end
+    }
+    out
+}
+
+priv fn fill(t: disk.Tree, dir: u32, area: disk.Rect, depth: u8, m: disk.Metric, o: disk.LayoutOptions, mut out: Vec<disk.Tile>) {
+    let kids = t.ranked(dir, m)
+    if kids.len() == 0u64 { return }
+    let shown = std.num.min(kids.len(), o.max_children)
+    let weights: Vec<u64> = Vec.with_capacity(shown + 1u64)
+    for i in 0..shown { weights.push(kids[i].weight) }
+    let tail: u64 = 0
+    for i in shown..kids.len() { tail += kids[i].weight }
+    if tail > 0u64 { weights.push(tail) }
+    let rects = squarify(weights, area)
+    let gap = if depth == 0u8 { o.gap_outer } else { o.gap }
+    for i in 0..rects.len() {
+        let r = rects[i].inset(gap * 0.5)
+        if r.w < 1.0 || r.h < 1.0 { continue }
+        if i >= shown {
+            out.push(Tile { node: dir, rect: r, weight: tail, header: 0.0, depth, kind: .Others { count: kids.len() - shown } })
+            continue
+        }
+        let id = kids[i].id
+        let n = t.node(id)
+        if !n.is_dir() {
+            out.push(Tile { node: id, rect: r, weight: kids[i].weight, header: 0.0, depth, kind: .File })
+            continue
+        }
+        let band = if depth == 0u8 { o.header } else { o.header_inner }
+        let header = if r.w >= HEADER_MIN_W && r.h - band >= o.min_tile * 3.0 { band } else { 0.0 }
+        out.push(Tile { node: id, rect: r, weight: kids[i].weight, header, depth, kind: .Dir })
+        if depth + 1u8 >= o.max_depth { continue }
+        let inner = Rect { x: r.x + 1.0, y: r.y + std.f32.max(header, 1.0), w: r.w - 2.0, h: r.h - std.f32.max(header, 1.0) - 1.0 }
+        if inner.w >= o.min_tile * 2.0 && inner.h >= o.min_tile * 2.0 { fill(t, id, inner, depth + 1u8, m, o, mut out) }
+    }
+}
+
+/// Las piezas de `dir` dentro de `area`. Una carpeta va siempre antes que lo que contiene.
+pub fn layout(t: disk.Tree, dir: u32, area: disk.Rect, m: disk.Metric, o: disk.LayoutOptions) -> Vec<disk.Tile> {
+    let out: Vec<Tile> = []
+    fill(t, dir, area, 0u8, m, o, mut out)
+    out
+}
+
+/// La pieza más profunda bajo el punto.
+pub fn tile_at(tiles: Vec<disk.Tile>, x: f32, y: f32) -> Option<u64> {
+    let i = tiles.len()
+    while i > 0u64 {
+        i -= 1u64
+        if tiles[i].rect.holds(x, y) { return .Some(i) }
+    }
+    .None
+}

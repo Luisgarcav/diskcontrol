@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# Compila y abre. Los argumentos pasan tal cual: scripts/run ~/Descargas
+set -euo pipefail
+from=$PWD
+"$(dirname "$0")/build"
+bin="$(cd "$(dirname "$0")/.." && pwd)/out/diskcontrol"
+cd "$from"
+exec "$bin" "$@"

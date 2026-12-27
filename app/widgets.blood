@@ -1,0 +1,237 @@
+/// Las piezas de la interfaz, con las formas de la portada de blood-lang.org: sellos de tinta con
+/// los cantos irregulares, pestañas subrayadas a mano, barras tramadas y placas oscuras.
+namespace diskcontrol
+
+fn ink(mut v: ui.View<Msg>, pt: f32, face: u8, rgb: u32) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(tone(rgb)), font: ui.Font.sized(pt, face) })
+}
+
+fn soft(mut v: ui.View<Msg>) -> ui.StyleId { ink(mut v, 12.5, F_TEXT, INK_SOFT) }
+fn faint(mut v: ui.View<Msg>) -> ui.StyleId { ink(mut v, 12.0, F_TEXT, INK_FAINT) }
+
+/// Título de sección: condensada, en mayúsculas.
+fn heading(mut v: ui.View<Msg>, key: str, title: str) {
+    let st = ink(mut v, 15.0, F_HEAD, INK)
+    v.text(key, title, st)
+}
+
+/// El mismo texto da siempre los mismos defectos.
+priv fn seed_of(text: str) -> u32 { std.hash.fnv1a32(text) }
+
+/// Mancha un canto horizontal: aquí se pasa la tinta un punto, allá falta.
+priv fn rough_edge(mut v: ui.View<Msg>, y_out: f32, y_in: f32, w: f32, color: ui.Color, seed: u32) {
+    let x: f32 = 1.0
+    let i: u32 = 0u32
+    while x < w - 2.0 {
+        let n = scramble(i, y_out.to_u32(), seed)
+        let len = std.f32.min(3.0 + (n % 19u32).to_f32(), w - 1.0 - x)
+        if n % 5u32 == 0u32 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y_out, len, 1.0), fill: color }) }
+        else if n % 7u32 == 0u32 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y_in, std.f32.min(len, 6.0), 1.0), fill: tone(PAPER) }) }
+        x += len
+        i += 1u32
+    }
+}
+
+/// Un sello de `w` por `h` en la caja abierta. Los cantos salen hasta un punto por arriba y abajo.
+priv fn paint_stamp(mut v: ui.View<Msg>, w: f32, h: f32, color: ui.Color, seed: u32) {
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 1.0, w, h - 2.0), fill: color, radius: 2.0 })
+    rough_edge(mut v, 0.0, 1.0, w, color, seed)
+    rough_edge(mut v, h - 1.0, h - 2.0, w, color, seed ^ 77u32)
+}
+
+/// Un dato que se quiere ver de lejos: negro sobre sello rojo.
+fn stamp(mut v: ui.View<Msg>, key: str, text: str) {
+    let font = ui.Font.aligned(12.0, F_BOLD, .Center)
+    let w = v.measure_text(text, font) + 12.0
+    let st = v.style(ui.Style { color: .Some(tone(PAPER)), font, pad: ui.Insets.xy(0.0, 2.0) })
+    v.stack(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 20.0 } }) { mut v =>
+        v.stack("tinta", ui.Box.fill()) { mut v => paint_stamp(mut v, w, 20.0, tone(RED), seed_of(key)) }
+        v.text_box("t", text, .Fill, .Fill, st)
+    }
+}
+
+/// `Risky` es rojo, `Main` hueso y `Plain` una placa oscura.
+@derive(Copy, Eq)
+enum Weight { Main, Risky, Plain }
+
+const BUTTON_H: f32 = 30.0
+
+/// Botón de `w` puntos de ancho. Los rótulos van en mayúsculas.
+fn press(mut v: ui.View<Msg>, key: str, label: str, kind: Weight, w: f32, move msg: Msg) {
+    let font = ui.Font.aligned(12.0, F_BOLD, .Center)
+    let pad = ui.Insets.xy(8.0, 7.0)
+    if kind == .Plain {
+        let st = v.style(ui.Style {
+            bg: .Some(tone(PLATE)), hover_bg: .Some(tone(0x25221du32)), pressed_bg: .Some(tone(0x2f2b25u32)),
+            border_w: 1.0, border: .Some(tone(PLATE_EDGE)), hover_border: .Some(tone(0x5a544bu32)), radius: 3.0,
+            color: .Some(tone(INK)), font: ui.Font.aligned(12.0, F_TEXT, .Center), pad,
+        })
+        v.button_box(key, label, .Fixed { pt: w }, .Fixed { pt: BUTTON_H }, st, move msg)
+        return
+    }
+    let body = tone(if kind == .Risky { RED } else { BONE })
+    let st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear()), hover_bg: .Some(tone(0xffffffu32).with_alpha(0.16)), pressed_bg: .Some(tone(0u32).with_alpha(0.2)),
+        radius: 2.0, color: .Some(tone(PAPER)), font, pad,
+    })
+    v.stack(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: BUTTON_H } }) { mut v =>
+        v.stack("tinta", ui.Box.fill()) { mut v => paint_stamp(mut v, w, BUTTON_H, body, seed_of(label)) }
+        v.button_box("b", label, .Fill, .Fill, st, move msg)
+    }
+}
+
+/// Texto que se pulsa y enrojece bajo el puntero.
+fn link(mut v: ui.View<Msg>, key: str, label: str, strong: bool, move msg: Msg) {
+    let st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(tone(0xffffffu32).with_alpha(0.015)),
+        color: .Some(tone(if strong { 0xffffffu32 } else { INK_SOFT })), hover_color: .Some(tone(RED_TEXT)), radius: 2.0,
+        font: ui.Font.sized(14.0, if strong { F_BOLD } else { F_TEXT }), pad: ui.Insets.xy(4.0, 4.0),
+    })
+    v.button_box(key, label, .Hug, .Hug, st, move msg)
+}
+
+const TAB_H: f32 = 26.0
+
+/// Una pestaña. La elegida va subrayada en rojo, con trazo irregular; las demás, con una línea gris.
+fn tab(mut v: ui.View<Msg>, key: str, label: str, on: bool, move msg: Msg) {
+    let font = ui.Font.sized(12.5, F_TEXT)
+    let w = std.f32.ceil(v.measure_text(label, font)) + 1.0
+    let st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(tone(0xffffffu32).with_alpha(0.015)),
+        color: .Some(tone(if on { 0xffffffu32 } else { INK_SOFT })), hover_color: .Some(tone(0xffffffu32)), font, pad: ui.Insets.xy(0.0, 3.0),
+    })
+    v.stack(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: TAB_H } }) { mut v =>
+        v.stack("linea", ui.Box.fill()) { mut v =>
+            if !on { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, TAB_H - 3.0, w, 1.0), fill: tone(LINE) }) }
+            else {
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, TAB_H - 4.0, w, 2.0), fill: tone(RED) })
+                rough_edge(mut v, TAB_H - 5.0, TAB_H - 4.0, w, tone(RED), seed_of(label))
+                rough_edge(mut v, TAB_H - 2.0, TAB_H - 3.0, w, tone(RED), seed_of(label) ^ 5u32)
+            }
+        }
+        v.button_box("b", label, .Fill, .Fill, st, move msg)
+    }
+}
+
+/// Un interruptor: cuadro lleno o vacío y su nombre.
+fn toggle(mut v: ui.View<Msg>, key: str, label: str, on: bool, move msg: Msg) {
+    let font = ui.Font.sized(12.5, F_TEXT)
+    let w = std.f32.ceil(v.measure_text(label, font)) + 19.0
+    let st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(tone(0xffffffu32).with_alpha(0.015)),
+        color: .Some(tone(if on { INK } else { INK_FAINT })), hover_color: .Some(tone(0xffffffu32)), font, pad: ui.Insets { left: 17.0, top: 4.0, right: 0.0, bottom: 4.0 },
+    })
+    v.stack(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: TAB_H } }) { mut v =>
+        v.stack("cuadro", ui.Box.fill()) { mut v =>
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 7.5, 11.0, 11.0), fill: ui.Color.clear(), border_w: 1.0, border_color: tone(if on { RED } else { INK_FAINT }) })
+            if on { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(2.5, 10.0, 6.0, 6.0), fill: tone(RED) }) }
+        }
+        v.button_box("b", label, .Fill, .Fill, st, move msg)
+    }
+}
+
+/// Botón cuadrado de un signo.
+fn knob(mut v: ui.View<Msg>, key: str, sign: str, move msg: Msg) {
+    let st = v.style(ui.Style {
+        bg: .Some(tone(PLATE)), hover_bg: .Some(tone(0x25221du32)), pressed_bg: .Some(tone(0x2f2b25u32)),
+        border_w: 1.0, border: .Some(tone(PLATE_EDGE)), radius: 3.0, color: .Some(tone(INK)), font: ui.Font.aligned(13.0, F_BOLD, .Center), pad: ui.Insets.xy(0.0, 3.0),
+    })
+    v.button_box(key, sign, .Fixed { pt: 25.0 }, .Fixed { pt: 25.0 }, st, move msg)
+}
+
+/// Muestra tramada de una tinta, para la leyenda.
+fn swatch(mut v: ui.View<Msg>, key: str, rgb: u32) {
+    let c = tone(rgb)
+    v.stack(key, ui.Box { w: .Fixed { pt: 12.0 }, h: .Fixed { pt: 12.0 } }) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, 12.0, 1.5), fill: c })
+        for y in 1u32..8u32 {
+            for x in 0u32..8u32 {
+                if (x + y) % 2u32 == 0u32 || (y < 4u32 && (x + 2u32 * y) % 4u32 == 1u32) {
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x.to_f32() * 1.5, y.to_f32() * 1.5, 1.5, 1.5), fill: c })
+                }
+            }
+        }
+    }
+}
+
+/// Una barra como las de la portada: lo lleno en trama roja y el resto rayado en gris.
+fn gauge(mut v: ui.View<Msg>, key: str, part: f32, width: f32) {
+    let h: f32 = 15.0
+    let cut = std.f32.round(width * ui.clamp01(part) / 1.5) * 1.5
+    v.stack(key, ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: h } }) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, cut, h), fill: tone(RED) })
+        // Los huecos de la trama: más donde el ruido dice que falta tinta.
+        let cols = (cut / 1.5).to_u32()
+        for y in 0u32..10u32 {
+            for x in 0u32..cols {
+                let blot = scramble(x / 14u32, y / 4u32, 9u32) / 2u32 + scramble((x + 7u32) / 14u32, (y + 2u32) / 4u32, 23u32) / 2u32
+                let holes = if blot > 150u32 { 0u32 } else if blot > 105u32 { 1u32 } else { 2u32 }
+                let open = (holes >= 1u32 && x % 4u32 == (y % 2u32) * 2u32 && y % 2u32 == 0u32) || (holes == 2u32 && (x + y) % 2u32 == 0u32)
+                if open { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x.to_f32() * 1.5, y.to_f32() * 1.5, 1.5, 1.5), fill: tone(0x2a0a10u32) }) }
+            }
+        }
+        let tris: Vec<ui.engine.TriInst> = []
+        let c = cut + 4.0
+        while c < width + h {
+            stripe(cut, 0.0, width, h, c, tone(0x5a5a5au32), mut tris)
+            c += 5.0
+        }
+        v.tris(tris)
+    }
+}
+
+/// Una franja diagonal fina, sobre la recta `x + y = c`, recortada a un rectángulo.
+priv fn stripe(left: f32, top: f32, right: f32, bottom: f32, c: f32, color: ui.Color, mut out: Vec<ui.engine.TriInst>) {
+    let x0 = std.f32.max(left, c - bottom)
+    let x1 = std.f32.min(right, c - top)
+    if x1 - x0 < 0.5 { return }
+    let y0 = c - x0
+    let y1 = c - x1
+    let k: f32 = 0.4
+    out.push(ui.engine.tri_solid(x0 - k, y0 - k, x1 - k, y1 - k, x1 + k, y1 + k, color, 1.0, ui.engine.NO_CLIP, 0u32))
+    out.push(ui.engine.tri_solid(x0 - k, y0 - k, x1 + k, y1 + k, x0 + k, y0 + k, color, 1.0, ui.engine.NO_CLIP, 0u32))
+}
+
+/// La gota partida en piezas, como el mapa, y el nombre en Anton. Es también el icono.
+fn wordmark(mut v: ui.View<Msg>) {
+    let st = ink(mut v, 27.0, F_MARK, RED)
+    v.row("marca", ui.Box { w: .Hug, h: .Fixed { pt: 36.0 }, align: .Center, gap: 7.0 }) { mut v =>
+        v.stack("gota", ui.Box { w: .Fixed { pt: 19.0 }, h: .Fixed { pt: 27.0 } }) { mut v => gota(mut v, 19.0, 27.0) }
+        v.text("nombre", "DISKCONTROL", st)
+    }
+}
+
+/// Contorno de la gota: medio ancho a la altura `t` (0 arriba, 1 abajo), con radio 1.
+fn drop_half(t: f32, w: f32, h: f32) -> f32 {
+    let r = w * 0.5
+    let mid = h - r
+    let y = t * h
+    // Recta tangente al círculo desde la punta y, debajo, el propio círculo.
+    let touch = mid - r * r / mid
+    if y < touch { return y * std.f32.sqrt(r * r - (touch - mid) * (touch - mid)) / touch }
+    let d = y - mid
+    std.f32.sqrt(std.f32.max(r * r - d * d, 0.0))
+}
+
+priv fn gota(mut v: ui.View<Msg>, w: f32, h: f32) {
+    let tris: Vec<ui.engine.TriInst> = []
+    let rows: u32 = 36u32
+    let c = tone(RED)
+    let mid = w * 0.5
+    for i in 0u32..rows {
+        let t0 = i.to_f32() / rows.to_f32()
+        let t1 = (i + 1u32).to_f32() / rows.to_f32()
+        let a = drop_half(t0, w, h)
+        let b = drop_half(t1, w, h)
+        tris.push(ui.engine.tri_solid(mid - a, t0 * h, mid + a, t0 * h, mid + b, t1 * h, c, 1.0, ui.engine.NO_CLIP, 0u32))
+        tris.push(ui.engine.tri_solid(mid - a, t0 * h, mid + b, t1 * h, mid - b, t1 * h, c, 1.0, ui.engine.NO_CLIP, 0u32))
+    }
+    v.stack("tinta", ui.Box.fill()) { mut v => v.tris(tris) }
+    // Las juntas del mosaico.
+    v.stack("juntas", ui.Box.fill()) { mut v =>
+        let cut = tone(PAPER)
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, h * 0.60, w, 1.5), fill: cut })
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(w * 0.58, h * 0.60, 1.5, h * 0.40), fill: cut })
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(w * 0.58, h * 0.79, w * 0.42, 1.5), fill: cut })
+    }
+}

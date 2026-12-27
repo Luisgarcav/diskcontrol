@@ -1,0 +1,57 @@
+namespace disk
+
+test "human_size elige la unidad y un decimal" {
+    assert human_size(0u64) == "0 B"
+    assert human_size(1023u64) == "1023 B"
+    assert human_size(1536u64) == "1.5 KiB"
+    assert human_size(64u64 * 1024u64 * 1024u64) == "64 MiB"
+    assert human_size(317u64 * 1024u64 * 1024u64 * 1024u64 + 5u64) == "317 GiB"
+    assert human_size(std.u64.MAX) == "16777215 TiB"
+}
+
+test "human_count separa miles" {
+    assert human_count(7u64) == "7"
+    assert human_count(1000u64) == "1,000"
+    assert human_count(1204331u64) == "1,204,331"
+}
+
+test "las antigüedades respetan los tramos" {
+    let now = 1_700_000_000i64
+    assert Age.of(now, now) == .Week
+    assert Age.of(now - 8i64 * DAY_SECS, now) == .Month
+    assert Age.of(now - 400i64 * DAY_SECS, now) == .Older
+    assert Age.of(now + 5000i64, now) == .Week
+    assert human_age(now - 3i64 * DAY_SECS, now) == "hace 3 días"
+}
+
+const TABLE: str = "28 1 0:33 /@ / rw shared:1 - btrfs /dev/mapper/root rw,subvol=/@\n60 28 0:33 /@log /var/log rw shared:30 - btrfs /dev/mapper/root rw\n61 28 0:33 /@home /home rw shared:31 - btrfs /dev/mapper/root rw\n62 28 259:1 / /boot rw - vfat /dev/nvme0n1p1 rw\n63 28 0:33 /@/srv /mnt/copia rw - btrfs /dev/mapper/root rw\n64 28 0:33 /@snapshots /.snapshots rw - btrfs /dev/mapper/root rw\n65 61 0:90 / /home/a\\040b rw - tmpfs tmpfs rw\n"
+
+test "solo entran los subvolúmenes distintos del mismo disco" {
+    let mounts = parse_mounts(TABLE)
+    assert mounts.len() == 7u64
+    assert mounts[6].point == "/home/a b"
+    let got = same_disk_mounts(mounts, "/")
+    assert got.len() == 2u64
+    assert got[0] == "/home"
+    assert got[1] == "/var/log"
+    // Desde una carpeta sin subvolúmenes debajo no se añade nada.
+    assert same_disk_mounts(mounts, "/home/ana").len() == 0u64
+    assert holds_mount(mounts, "/home")
+    assert holds_mount(mounts, "/var")
+    assert !holds_mount(mounts, "/home/ana")
+}
+
+test "is_within compara por componentes" {
+    assert is_within("/home/a/b", "/home/a")
+    assert is_within("/home/a", "/home/a")
+    assert !is_within("/home/ab", "/home/a")
+    assert is_within("/x", "/")
+}
+
+test "space_of lee el volumen real" {
+    provide { VfsSys } {
+        let .Some(s) = space_of("/") else { assert false; return }
+        assert s.total > 0u64 && s.free <= s.total && s.available <= s.free
+        assert space_of("/no/existe/esta/ruta") is .None
+    }
+}

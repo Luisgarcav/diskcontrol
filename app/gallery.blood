@@ -1,0 +1,45 @@
+/// Capturas de pantallas concretas, para revisar la interfaz sin abrir ventana:
+///
+///     diskcontrol RUTA --pantalla revisar --headless-render salida.png --frames 3
+///
+/// Solo lee. Lo que muestra como borrado es inventado.
+namespace diskcontrol
+
+priv fn mark_biggest(mut a: App, how_many: u64) needs { std.os.Libc } {
+    for k in a.tree.ranked(disk.ROOT, .Disk) {
+        if a.marks.len() >= how_many { return }
+        a.toggle_mark(k.id)
+    }
+    a.notice = ""
+}
+
+/// Pone `a`, ya escaneada, en la pantalla `name`. Un nombre desconocido es un texto que filtrar.
+fn pose(mut a: App, name: str) needs { std.os.Libc } {
+    match name {
+        "" => ()
+        "espera" => { a.ready = false; a.scanning = true; a.counts = disk.Counts { files: 1_204_331u64, dirs: 90_112u64, bytes: 317_000_000_000u64, errors: 12u64 } }
+        "fallo" => { a.ready = false; a.failed = .Some("permiso denegado") }
+        "archivos" => a.look = .Files
+        "antiguedad" => a.look = .Age
+        "ayuda" => a.screen = .Help
+        "marcas" => { mark_biggest(mut a, 3u64); a.sibling(1i32); a.sibling(1i32) }
+        "revisar" => { mark_biggest(mut a, 6u64); a.screen = .Review }
+        "confirmar" => { mark_biggest(mut a, 3u64); a.how = .Forever; a.screen = .Confirm }
+        "curso" | "hecho" => {
+            mark_biggest(mut a, 4u64)
+            a.how = .Forever
+            for i in 0..a.marks.len() {
+                a.outcomes.push(Outcome { path: a.marks[i].target.path.clone(), size: a.marks[i].size, node: a.marks[i].node, settled: i < 3u64, why: if i == 1u64 { .Some("permiso denegado") } else { .None } })
+            }
+            a.finished = 3u64
+            a.erased = 48_211u64
+            a.freed_from = a.space
+            a.screen = if name == "curso" { .Running } else { .Done }
+        }
+        _ => {
+            // Cualquier otra cosa es un texto que filtrar.
+            a.query = name.clone()
+            a.filter = .Some(disk.filter(a.tree, a.query))
+        }
+    }
+}

@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Compila en out/diskcontrol.
+set -euo pipefail
+source "$(dirname "$0")/env"
+mkdir -p out
+blood --all-errors build diskcontrol.main -o out/diskcontrol

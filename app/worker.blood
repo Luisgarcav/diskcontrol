@@ -1,0 +1,54 @@
+/// La tarea de fondo: todo lo que tarda. Atiende un encargo cada vez y contesta por un canal.
+namespace diskcontrol
+
+/// La hora local, como la anota la papelera.
+fn stamp_now() -> str needs { std.sys.Clock } {
+    try { std.time.format_civil(std.time.local(std.sys.Clock.wall())?, "%Y-%m-%dT%H:%M:%S") } catch {
+        std.sys.IoError { .. } => "1970-01-01T00:00:00"
+    }
+}
+
+/// Escanea y clasifica. También lo usa la captura sin ventana, antes de dibujar nada.
+fn survey(root: str, hidden: bool, p: disk.Progress) -> Report
+    needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, disk.VfsSys }
+{
+    match move disk.scan(root, p, hidden) {
+        .Done { tree, notes } => {
+            let t = move tree
+            disk.classify(mut t)
+            .Scanned { tree: move t, notes: move notes, mounts: disk.read_mounts(), space: disk.space_of(root), now: std.time.wall_ns() / 1_000_000_000i64 }
+        }
+        .Cancelled => .ScanStopped
+        .Failed { why } => .ScanFailed { why }
+    }
+}
+
+/// `false` si la ventana ya no escucha.
+priv fn tell(out: std.sync.Channel<Report>, move r: Report) -> bool { out.send(move r) is .Ok(_) }
+
+priv fn show_outside(path: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("xdg-open")
+    std.sys.arg(mut cmd, path)
+    try { std.sys.Process.run_status(cmd)?.status is .Code { code: 0u8 } } catch { std.sys.IoError { .. } => false }
+}
+
+/// Atiende encargos hasta que se cierre el canal.
+fn serve(jobs: std.sync.Channel<Job>, out: std.sync.Channel<Report>, p: disk.Progress, w: disk.Work)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks, disk.VfsSys, disk.Eraser }
+{
+    loop {
+        let job: Job = try { jobs.recv()? } catch { std.sync.ChannelClosed {} => return }
+        match move job {
+            .Scan { root, hidden } => if !tell(out, survey(root, hidden, p)) { return }
+            .Show { path } => if !show_outside(path) { let _ = tell(out, .ShowFailed) }
+            .Remove { targets, how, fence } => {
+                let stamp = stamp_now()
+                for i in 0..targets.len() {
+                    if w.stop.load(.Acquire) { break }
+                    let _ = tell(out, .Removed { index: i, why: disk.remove(targets[i], how, fence, stamp, w) })
+                }
+                if !tell(out, .AllRemoved { space: disk.space_of(fence.root) }) { return }
+            }
+        }
+    }
+}

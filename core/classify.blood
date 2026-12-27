@@ -1,0 +1,249 @@
+/// Qué es cada carpeta y si su espacio se puede recuperar, a partir de los nombres.
+///
+/// Las tablas siguen las de disktree. Un nombre conocido manda; uno desconocido hereda el tipo
+/// de la carpeta que lo contiene, y en el primer nivel toma el de su hijo más grande reconocible.
+namespace disk
+
+@derive(Copy, Eq)
+pub enum Kind { Code, Agents, Tools, Synced, Git, Media, Documents, Cache, Other }
+
+pub const KIND_COUNT: u64 = 9u64
+
+pub fn Kind.code(k: disk.Kind) -> u8 {
+    match k {
+        .Code => 0u8
+        .Agents => 1u8
+        .Tools => 2u8
+        .Synced => 3u8
+        .Git => 4u8
+        .Media => 5u8
+        .Documents => 6u8
+        .Cache => 7u8
+        .Other => 8u8
+    }
+}
+
+pub fn Kind.from_code(c: u8) -> disk.Kind {
+    match c {
+        0u8 => .Code
+        1u8 => .Agents
+        2u8 => .Tools
+        3u8 => .Synced
+        4u8 => .Git
+        5u8 => .Media
+        6u8 => .Documents
+        7u8 => .Cache
+        _ => .Other
+    }
+}
+
+pub fn Kind.label(k: disk.Kind) -> str {
+    match k {
+        .Code => "Código"
+        .Agents => "Agentes"
+        .Tools => "Herramientas"
+        .Synced => "Sincronizado"
+        .Git => "Git"
+        .Media => "Multimedia"
+        .Documents => "Documentos"
+        .Cache => "Caché"
+        .Other => "Otros"
+    }
+}
+
+/// Por qué se puede recuperar el espacio de una carpeta.
+@derive(Copy, Eq)
+pub enum Reclaim { Regenerable, SyncHistory, PackageStore, BuildOutput, Reinstallable, SandboxLayers, Snapshots, Trash, Temporary }
+
+pub fn Reclaim.code(r: disk.Reclaim) -> u8 {
+    match r {
+        .Regenerable => 0u8
+        .SyncHistory => 1u8
+        .PackageStore => 2u8
+        .BuildOutput => 3u8
+        .Reinstallable => 4u8
+        .SandboxLayers => 5u8
+        .Snapshots => 6u8
+        .Trash => 7u8
+        .Temporary => 8u8
+    }
+}
+
+pub fn Reclaim.from_code(c: u8) -> disk.Reclaim {
+    match c {
+        0u8 => .Regenerable
+        1u8 => .SyncHistory
+        2u8 => .PackageStore
+        3u8 => .BuildOutput
+        4u8 => .Reinstallable
+        5u8 => .SandboxLayers
+        6u8 => .Snapshots
+        7u8 => .Trash
+        _ => .Temporary
+    }
+}
+
+pub fn Reclaim.label(r: disk.Reclaim) -> str {
+    match r {
+        .Regenerable => "se regenera"
+        .SyncHistory => "historial de sincronización"
+        .PackageStore => "almacén de paquetes"
+        .BuildOutput => "salida de compilación"
+        .Reinstallable => "se reinstala"
+        .SandboxLayers => "capas de contenedor"
+        .Snapshots => "instantáneas"
+        .Trash => "papelera"
+        .Temporary => "temporal"
+    }
+}
+
+/// Tipo en los cuatro bits bajos, motivo más uno en los altos.
+priv fn pack(k: disk.Kind, r: Option<disk.Reclaim>) -> u8 {
+    let hi = match r { .Some(x) => x.code() + 1u8, .None => 0u8 }
+    k.code() | (hi << 4u8)
+}
+
+@inline pub fn Node.kind(n: disk.Node) -> disk.Kind { Kind.from_code(n.class & 15u8) }
+
+@inline pub fn Node.reclaim(n: disk.Node) -> Option<disk.Reclaim> {
+    let hi = n.class >> 4u8
+    if hi == 0u8 { .None } else { .Some(Reclaim.from_code(hi - 1u8)) }
+}
+
+/// El tipo que anuncia un nombre por sí solo.
+pub fn kind_of_name(name: str) -> Option<disk.Kind> {
+    let low = std.text.ascii_lower_str(name)
+    if low.starts_with("onedrive - ") || low.starts_with("dropbox (") { return .Some(.Synced) }
+    match low {
+        "src" | "code" | "projects" | "repos" | "dev" | "work" | "workspace" | "workspaces" | "github.com"
+        | "gitlab.com" | "sites" | "development" => .Some(.Code)
+        ".codex" | ".claude" | ".herdr" | ".pi" | ".cursor" | ".aider" | ".gemini" | ".continue" | ".windsurf"
+        | ".microsandbox" | ".omp" | ".agents" | ".openai" | "tries" | "worktrees" | "experiments" | "scratch"
+        | "playground" => .Some(.Agents)
+        ".cargo" | ".rustup" | ".local" | ".npm" | ".pnpm-store" | "pnpm" | ".bun" | ".deno" | "go" | ".gradle"
+        | ".m2" | ".platformio" | "mise" | ".mise" | ".pyenv" | ".nvm" | ".gem" | "gem" | ".rbenv" | ".espressif"
+        | ".arduino15" | ".config" | ".vscode" | ".zig" | ".rye" | ".conda" | "anaconda3" | "miniconda3" | ".opam"
+        | ".ghcup" | ".stack" | ".julia" | ".dotnet" | ".android" | ".sdkman" | ".volta" | ".yarn" | ".java"
+        | ".nuget" | ".blood" => .Some(.Tools)
+        "sync" | "dropbox" | "nextcloud" | "google drive" | "onedrive" | "pclouddrive" | "mega" | ".stversions"
+            => .Some(.Synced)
+        ".git" => .Some(.Git)
+        "pictures" | "photos" | "music" | "videos" | "movies" | "steam" | "steamlibrary" | "steamapps" | "emulation"
+        | "models" | ".ollama" | ".lmstudio" | "games" | "wineprefix"
+        | "imágenes" | "música" | "vídeos" | "fotos" => .Some(.Media)
+        "documents" | "desktop" | "downloads" | "books" | "notes" | "obsidian" | "public" | "templates"
+        | "documentos" | "escritorio" | "descargas" => .Some(.Documents)
+        ".cache" | "cache" | "caches" | ".ccache" | ".sccache" | "_cacache" | "__pycache__" | "node_modules" | "trash"
+        | ".trash" | "tmp" | ".tmp" | "temp" | "npm-cache" | "glcache" | "crashdumps" => .Some(.Cache)
+        _ => .None
+    }
+}
+
+/// Un almacén de git se reconoce por su forma aunque se llame de otra manera.
+priv fn is_git_store(t: disk.Tree, id: u32) -> bool {
+    let objects: [u8] = b"objects"
+    let refs: [u8] = b"refs"
+    let head: [u8] = b"HEAD"
+    t.child_named(id, objects) is .Some(_) && t.child_named(id, refs) is .Some(_) && t.child_named(id, head) is .Some(_)
+}
+
+priv fn reclaim_of(t: disk.Tree, id: u32, name: str, parent: disk.Kind) -> Option<disk.Reclaim> {
+    let mother = t.node(id).parent
+    match std.text.ascii_lower_str(name) {
+        ".cache" | "cache" | "caches" | ".ccache" | ".sccache" | "_cacache" | "npm-cache" | "glcache" => .Some(.Regenerable)
+        ".stversions" => .Some(.SyncHistory)
+        ".pnpm-store" | "pnpm" => .Some(.PackageStore)
+        "__pycache__" | ".pytest_cache" | ".mypy_cache" | ".ruff_cache" | ".next" | ".turbo" | ".parcel-cache" => .Some(.BuildOutput)
+        // `target` y `node_modules` son nombres corrientes: solo cuentan junto a su manifiesto.
+        "target" => {
+            let manifest: [u8] = b"Cargo.toml"
+            if t.child_named(mother, manifest) is .Some(_) { .Some(.BuildOutput) } else { .None }
+        }
+        "node_modules" => {
+            let manifest: [u8] = b"package.json"
+            if t.child_named(mother, manifest) is .Some(_) { .Some(.Reinstallable) } else { .None }
+        }
+        "layers" => if parent == .Agents { .Some(.SandboxLayers) } else { .None }
+        "snapshots" => if parent == .Agents { .Some(.Snapshots) } else { .None }
+        "trash" | ".trash" => .Some(.Trash)
+        "tmp" | ".tmp" | "temp" | "crashdumps" => .Some(.Temporary)
+        _ => .None
+    }
+}
+
+/// El tipo del hijo más grande con nombre conocido, bajando hasta tres niveles por el mayor. Tener
+/// una caché dentro no convierte a una carpeta en caché: `/usr/lib` no sobra por un `__pycache__`.
+priv fn dominant_kind(t: disk.Tree, dir: u32) -> Option<disk.Kind> {
+    let at = dir
+    for _ in 0..3u64 {
+        let next: Option<u32> = .None
+        for r in t.ranked(at, .Disk) {
+            if !t.node(r.id).is_dir() { continue }
+            if next is .None { next = .Some(r.id) }
+            if kind_of_name(t.name(r.id)) is .Some(k) && k != .Cache { return .Some(k) }
+            if is_git_store(t, r.id) { return .Some(.Git) }
+        }
+        let .Some(n) = next else { return .None }
+        at = n
+    }
+    .None
+}
+
+/// Clasifica todo el árbol. Los archivos heredan la clase de su carpeta.
+pub fn classify(mut t: disk.Tree) {
+    for i in 0..t.dirs.len() {
+        let dir = t.dirs[i].node
+        let d = t.node(dir)
+        let here = d.kind()
+        let here_reclaim = d.reclaim()
+        for c in d.first..d.first + d.count {
+            let n = t.node(c)
+            let class = d.class
+            if n.is_dir() {
+                let name = t.name(c)
+                let k: disk.Kind = match kind_of_name(name) {
+                    .Some(k) => k
+                    .None => if is_git_store(t, c) { .Git } else if dir == ROOT { dominant_kind(t, c) ?? .Other } else { here }
+                }
+                let r = if here_reclaim is .Some(_) { here_reclaim } else { reclaim_of(t, c, name, here) }
+                class = pack(k, r)
+            }
+            n.class = class
+            t.nodes[c.to_u64()] = n
+        }
+    }
+}
+
+/// Una carpeta recuperable que conviene mirar.
+@derive(Copy)
+pub struct Hint { pub id: u32, pub size: u64, pub why: disk.Reclaim }
+
+pub const HINT_MIN: u64 = 64u64 * 1024u64 * 1024u64
+
+/// Las carpetas recuperables más grandes, sin repetir una dentro de otra.
+pub fn hints(t: disk.Tree, max: u64) -> Vec<disk.Hint> {
+    let out: Vec<Hint> = []
+    for row in t.dirs {
+        if row.node == ROOT { continue }
+        let n = t.node(row.node)
+        if n.has(F_GONE) { continue }
+        let .Some(why) = n.reclaim() else { continue }
+        if n.disk < HINT_MIN || t.node(n.parent).reclaim() is .Some(_) { continue }
+        if !t.hidden_counted && has_hidden_part(t, row.node) { continue }
+        out.push(Hint { id: row.node, size: n.disk, why })
+    }
+    out.sort_unstable_by { a, b => if a.size != b.size { b.size.cmp(a.size) } else { a.id.cmp(b.id) } }
+    out.truncate(max)
+    out
+}
+
+/// Si el nodo, o alguna carpeta que lo contiene, está oculto.
+pub fn has_hidden_part(t: disk.Tree, id: u32) -> bool {
+    let at = id
+    while at != ROOT {
+        let n = t.node(at)
+        if n.hidden() { return true }
+        at = n.parent
+    }
+    false
+}

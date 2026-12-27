@@ -1,0 +1,93 @@
+/// Colores y letras. Son los de la portada de blood-lang.org: tinta blanca y roja sobre casi negro.
+///
+/// En el mapa, el rojo macizo quiere decir «marcado». En las pantallas de borrado, «no se puede
+/// deshacer». Fuera de eso el rojo solo subraya.
+namespace diskcontrol
+
+const PAPER: u32 = 0x0b0b0bu32
+/// Placas: campos, botones secundarios y la fila bajo el puntero.
+const PLATE: u32 = 0x191713u32
+const PLATE_EDGE: u32 = 0x302d28u32
+const LINE: u32 = 0x4a4a4au32
+const INK: u32 = 0xf2f2f2u32
+const INK_SOFT: u32 = 0xa8a8a8u32
+const INK_FAINT: u32 = 0x7c7c7cu32
+/// Hueso: el botón principal cuando lo que hace tiene vuelta atrás.
+const BONE: u32 = 0xe8e4dau32
+const RED: u32 = 0xdc1f3au32
+/// Fondo de lo que hay dentro de algo marcado.
+const MARKED: u32 = 0xc81a34u32
+/// El mismo rojo, legible en letra pequeña.
+const RED_TEXT: u32 = 0xff4d62u32
+const GOOD: u32 = 0x9cc27cu32
+
+/// Casillas de letra propias. Los archivos están en `assets/fonts`; ver `lettering`.
+const F_TEXT: u8 = ui.FACE_USER
+const F_BOLD: u8 = ui.FACE_USER + 1u8
+const F_HEAD: u8 = ui.FACE_USER + 2u8
+const F_MARK: u8 = ui.FACE_USER + 3u8
+
+fn tone(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
+
+/// Una mezcla de dos colores `0xRRGGBB`; `t` va de 0 (`a`) a 256 (`b`).
+@inline
+fn blend(a: u32, b: u32, t: u32) -> u32 {
+    let s = 256u32 - t
+    let r = ((a >> 16u32) & 255u32) * s + ((b >> 16u32) & 255u32) * t
+    let g = ((a >> 8u32) & 255u32) * s + ((b >> 8u32) & 255u32) * t
+    let u = (a & 255u32) * s + (b & 255u32) * t
+    ((r >> 8u32) << 16u32) | ((g >> 8u32) << 8u32) | (u >> 8u32)
+}
+
+/// La tinta de cada tipo. Las cachés, que es lo que casi siempre sobra, van en rojo.
+fn kind_ink(k: disk.Kind) -> u32 {
+    match k {
+        .Code => 0xf0ece2u32
+        .Agents => 0xe3bd6au32
+        .Tools => 0xb3946cu32
+        .Synced => 0x7ea4b5u32
+        .Git => 0xf08fa6u32
+        .Media => 0xb7a0d6u32
+        .Cache => 0xe8243fu32
+        .Documents => 0x96b07eu32
+        .Other => 0x8d877du32
+    }
+}
+
+/// La sangre se seca: rojo vivo lo de esta semana, casi negro lo olvidado.
+fn age_ink(a: disk.Age) -> u32 {
+    match a {
+        .Week => 0xff5468u32
+        .Month => 0xdc1f3au32
+        .HalfYear => 0x9c3040u32
+        .Year => 0x76524fu32
+        .Older => 0x5d5750u32
+    }
+}
+
+fn age_label(a: disk.Age) -> str {
+    match a {
+        .Week => "Esta semana"
+        .Month => "Este mes"
+        .HalfYear => "Seis meses"
+        .Year => "Este año"
+        .Older => "Más viejo"
+    }
+}
+
+const AGES: [disk.Age; 5] = [.Week, .Month, .HalfYear, .Year, .Older]
+
+/// Las letras de la portada, de `dir`. Si falta un archivo, la monoespaciada del sistema.
+fn lettering(dir: str) -> ui.app.FontSet needs { std.sys.Fs } {
+    let set = ui.app.FontSet.new()
+    let files: [(u8, str); 4] = [
+        (F_TEXT, "OpenMonoKinky-Regular.ttf"), (F_BOLD, "OpenMono-Bold.ttf"),
+        (F_HEAD, "OpenMono-CondensedMedium.ttf"), (F_MARK, "Anton-Regular.woff2"),
+    ]
+    for (face, name) in files {
+        let path = "$dir/$name"
+        let found = (try { std.sys.Fs.stat(path)?.kind is .File }).ok() ?? false
+        set.add(face, if found { path } else { "monospace" })
+    }
+    set
+}

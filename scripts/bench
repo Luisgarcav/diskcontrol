@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+"""Compara el escaneo de diskcontrol con el de disktree-cli.
+
+    scripts/bench --disktree ~/disktree/target/release/disktree-cli /usr ~/.local
+
+Cada medida es un proceso entero: arrancar, escanear, resumir y salir. La primera vuelta calienta
+la caché del sistema y no cuenta. En las demás se alterna el orden, para que lo que cambie en la
+máquina durante la prueba no favorezca a nadie. Se publican medianas.
+
+disktree guarda aquí su caché en una carpeta temporal: no lee ni toca la del usuario.
+"""
+
+import argparse
+import json
+import os
+import pathlib
+import re
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+
+def run(args):
+    """Ejecuta `args` y devuelve (salida, segundos, segundos de CPU, pico de memoria en MiB)."""
+    with tempfile.TemporaryFile() as out:
+        started = time.monotonic()
+        child = subprocess.Popen(args, stdout=out, stderr=subprocess.DEVNULL)
+        _, status, used = os.wait4(child.pid, 0)
+        wall = time.monotonic() - started
+        child.returncode = os.waitstatus_to_exitcode(status)
+        if child.returncode != 0:
+            sys.exit(f"falló ({child.returncode}): {' '.join(map(str, args))}")
+        out.seek(0)
+        text = out.read().decode(errors="replace")
+    return text, wall, used.ru_utime + used.ru_stime, used.ru_maxrss / 1024
+
+
+def our_bytes(text):
+    return int(re.search(r"\((\d+) bytes\)", text)[1])
+
+
+def our_files(text):
+    return int(re.search(r"archivos\s+([\d,]+)", text)[1].replace(",", ""))
+
+
+def their_bytes(text):
+    return json.loads(text)["stats"]["allocated_bytes"]
+
+
+def seconds(value):
+    return f"{value * 1000:.0f} ms" if value < 1 else f"{value:.2f} s"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("rutas", nargs="+")
+    parser.add_argument("--disktree", required=True, help="el ejecutable disktree-cli")
+    parser.add_argument("--rondas", type=int, default=9)
+    parser.add_argument("--sin-cache", action="store_true", help="no mide las variantes con caché de disktree")
+    args = parser.parse_args()
+    ours = ROOT / "out/diskcontrol"
+    theirs = [args.disktree, "--json", "--depth", "1", "--top", "10"]
+
+    print(f"{os.cpu_count()} hilos, {args.rondas} rondas, medianas")
+    for path in args.rutas:
+        path = os.path.abspath(os.path.expanduser(path))
+        with tempfile.TemporaryDirectory(prefix="diskcontrol-bench-") as cache:
+            cached = [*theirs, "--cache-dir", cache]
+            cases = {
+                "diskcontrol": ([ours, "--resumen", path], our_bytes),
+                "disktree, sin caché": ([*theirs, "--fresh", "--mode", "memory", path], their_bytes),
+                "disktree, escribe su caché": ([*cached, "--fresh", path], their_bytes),
+                "disktree, lee su caché": ([*cached, "--max-age", "1h", path], their_bytes),
+            }
+            if args.sin_cache:
+                cases = dict(list(cases.items())[:2])
+            samples = {name: [] for name in cases}
+            totals = {name: set() for name in cases}
+            files = 0
+            names = list(cases)
+            for lap in range(args.rondas + 1):
+                # Leer la caché va siempre después de escribirla; lo demás rota.
+                first, second, *pair = names
+                blocks = [b for b in ([first], [second], pair) if b]
+                turn = lap % len(blocks)
+                blocks = blocks[turn:] + blocks[:turn]
+                for name in [n for block in blocks for n in block]:
+                    command, read_bytes = cases[name]
+                    text, *measured = run(command)
+                    totals[name].add(read_bytes(text))
+                    if name == names[0]:
+                        files = our_files(text)
+                    if lap:
+                        samples[name].append(measured)
+
+        print(f"\n{path}: {files:,} archivos")
+        seen = set().union(*totals.values())
+        if len(seen) == 1:
+            print(f"todos suman {seen.pop()} bytes")
+        else:
+            spread = (max(seen) - min(seen)) / max(seen)
+            print(f"los totales difieren un {spread:.4%}: la carpeta cambió durante la prueba, o alguien cuenta mal")
+        print("\n| | Tiempo | mín–máx | CPU | Memoria |\n|---|---:|---:|---:|---:|")
+        for name, rows in samples.items():
+            wall, cpu, memory = zip(*rows)
+            print(
+                f"| {name} | {seconds(statistics.median(wall))} | {seconds(min(wall))}–{seconds(max(wall))} "
+                f"| {seconds(statistics.median(cpu))} | {statistics.median(memory):.0f} MiB |"
+            )
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Pruebas y lint de los dos paquetes. Las pruebas solo escriben en /tmp/diskcontrol-pruebas.
+set -uo pipefail
+source "$(dirname "$0")/env"
+bad=0
+for pkg in core app; do
+    blood test "$pkg" || bad=1
+    blood lint "$pkg" || bad=1
+done
+exit $bad

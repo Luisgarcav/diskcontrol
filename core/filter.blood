@@ -1,0 +1,67 @@
+/// Filtro por nombre sobre todo el árbol.
+namespace disk
+
+pub const HIT_NONE: u8 = 0u8
+/// Contiene alguna coincidencia más abajo.
+pub const HIT_HOLDS: u8 = 1u8
+/// Su nombre coincide, o está dentro de algo que coincide.
+pub const HIT_MATCH: u8 = 2u8
+
+pub struct Filter {
+    /// Un estado por nodo.
+    pub hits: Vec<u8>
+    /// Coincidencias que no están dentro de otra, y lo que ocupan juntas.
+    pub count: u64
+    pub bytes: u64
+}
+
+/// Busca `text` en los nombres sin distinguir mayúsculas ASCII.
+pub fn filter(t: disk.Tree, text: str) -> disk.Filter {
+    let hits: Vec<u8> = []
+    hits.resize_u8(t.nodes.len(), HIT_NONE)
+    let needle = std.text.ascii_lower_str(text)
+    let want: [u8] = needle
+    let count: u64 = 0
+    let bytes: u64 = 0
+    // De arriba abajo: lo que está dentro de una coincidencia también lo es.
+    for row in t.dirs {
+        let d = t.node(row.node)
+        let inside = hits[row.node.to_u64()] == HIT_MATCH
+        for c in d.first..d.first + d.count {
+            if t.node(c).has(F_GONE) { continue }
+            if inside { hits[c.to_u64()] = HIT_MATCH; continue }
+            if !t.hidden_counted && t.node(c).hidden() { continue }
+            if !holds_fold(t.name_bytes(c), want) { continue }
+            hits[c.to_u64()] = HIT_MATCH
+            if hits[row.node.to_u64()] == HIT_NONE { hits[row.node.to_u64()] = HIT_HOLDS }
+            count += 1u64
+            bytes += t.node(c).disk
+        }
+    }
+    // De abajo arriba: una carpeta sabe si guarda alguna.
+    let i = t.dirs.len()
+    while i > 0u64 {
+        i -= 1u64
+        let id = t.dirs[i].node
+        if hits[id.to_u64()] == HIT_NONE { continue }
+        let mother = t.node(id).parent.to_u64()
+        if hits[mother] == HIT_NONE { hits[mother] = HIT_HOLDS }
+    }
+    Filter { hits, count, bytes }
+}
+
+priv fn holds_fold(name: [u8], low: [u8]) -> bool {
+    if low.len == 0u64 { return true }
+    if name.len < low.len { return false }
+    for i in 0..name.len - low.len + 1u64 {
+        let k: u64 = 0
+        while k < low.len {
+            let b = name[i + k]
+            let l = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+            if l != low[k] { break }
+            k += 1u64
+        }
+        if k == low.len { return true }
+    }
+    false
+}

@@ -1,0 +1,606 @@
+/// Las pantallas. Solo leen el estado; lo que se pulsa sale como `Msg`.
+namespace diskcontrol
+
+/// El camino del campo del filtro, para darle el foco.
+fn filter_id() -> ui.Id { ui.key("raiz").child("arriba").child("segunda").child("filtro") }
+
+/// Cada tramo de la ruta es un botón. Si no caben, se quitan los del medio.
+priv fn crumbs(a: App, mut v: ui.View<Msg>, room: f32) {
+    let chain: Vec<u32> = [a.at]
+    while chain[chain.len() - 1u64] != disk.ROOT { chain.push(a.tree.node(chain[chain.len() - 1u64]).parent) }
+    chain.reverse()
+    let font = ui.Font.sized(14.0, F_BOLD)
+    let names: Vec<str> = []
+    let wide: Vec<f32> = []
+    let total: f32 = 0.0
+    for id in chain {
+        let name = fit(mut v, shown_name(a.tree, id), font, 260.0)
+        let w = v.measure_text(name, font) + 18.0
+        total += w
+        wide.push(w)
+        names.push(name)
+    }
+    // Primero y último siempre; se saltan los que siguen al primero.
+    let skip: u64 = 0
+    while total > room && skip + 2u64 < chain.len() {
+        skip += 1u64
+        total -= wide[skip]
+    }
+    let gray = ink(mut v, 14.0, F_TEXT, LINE)
+    v.row("ruta", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+        for i in 0..chain.len() {
+            if i >= 1u64 && i <= skip {
+                if i == 1u64 { v.text("salto", "/ …", gray) }
+                continue
+            }
+            // La raíz del disco ya se llama «/».
+            if i > 0u64 && names[i - 1u64] != "/" { v.text("s$i", "/", gray) }
+            link(mut v, "c$i", names[i], i + 1u64 == chain.len(), .Go { node: chain[i] })
+        }
+    }
+}
+
+priv fn top_bar(a: App, mut v: ui.View<Msg>) {
+    let wide = v.vp().w
+    let pale = soft(mut v)
+    v.col("arriba", ui.Box { h: .Fixed { pt: TOP_H }, pad: ui.Insets.xy(EDGE, 10.0), gap: 4.0 }) { mut v =>
+        v.row("primera", ui.Box { h: .Fixed { pt: 36.0 }, align: .Center, gap: 18.0 }) { mut v =>
+            wordmark(mut v)
+            crumbs(a, mut v, wide - 500.0)
+            tab(mut v, "tamano", "TAMAÑO", a.look == .Size, .SetLook { ix: 0u64 })
+            tab(mut v, "cuantos", "ARCHIVOS", a.look == .Files, .SetLook { ix: 1u64 })
+            tab(mut v, "edad", "ANTIGÜEDAD", a.look == .Age, .SetLook { ix: 2u64 })
+        }
+        v.row("segunda", ui.Box { h: .Fixed { pt: 28.0 }, align: .Center, gap: 14.0 }) { mut v =>
+            let here = a.tree.node(a.at)
+            stamp(mut v, "total", disk.human_size(if a.apparent { here.apparent } else { here.disk }))
+            // Con el filtro abierto en una ventana estrecha no cabe todo.
+            if wide >= 1100.0 || !(a.typing || a.filter is .Some(_)) { v.text("cuenta", "en ${plural(here.files.to_u64(), "archivo", "archivos")}", ink(mut v, 12.5, F_TEXT, INK)) }
+            if a.typing {
+                let st = v.style(ui.Style {
+                    bg: .Some(tone(PLATE)), border_w: 1.0, border: .Some(tone(RED)), radius: 2.0, color: .Some(tone(INK)),
+                    font: ui.Font.sized(12.5, F_TEXT), pad: ui.Insets.xy(8.0, 5.0),
+                })
+                v.field("filtro", "Filtrar por nombre", a.query, ui.FieldSpec { w: .Fixed { pt: 210.0 }, h: .Fixed { pt: 26.0 }, style: st }) { move s => Msg.Query { text: s } }
+            } else {
+                tab(mut v, "abrir-filtro", if a.query == "" { "/ FILTRAR" } else { "/ ${a.query}" }, a.query != "", .StartFilter)
+            }
+            if a.filter is .Some(f) {
+                v.text("aciertos", if f.count == 0u64 { "sin coincidencias" } else { "${plural(f.count, "coincidencia", "coincidencias")}, ${disk.human_size(f.bytes)}" }, pale)
+            } else if a.scanning && a.ready {
+                v.text("reescaneo", "escaneando: ${disk.human_size(a.counts.bytes)}", ink(mut v, 12.5, F_TEXT, RED_TEXT))
+            }
+            v.space()
+            toggle(mut v, "ocultos", "OCULTOS", a.hidden, .ToggleHidden)
+            toggle(mut v, "aparente", "CONTENIDO", a.apparent, .ToggleApparent)
+            v.row("hondo", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                knob(mut v, "menos", "−", .Shallower)
+                v.text("niveles", if a.depth == 1u8 { "1 nivel " } else { "${a.depth} niveles" }, pale)
+                knob(mut v, "mas", "+", .Deeper)
+            }
+        }
+        legend(a, mut v)
+    }
+}
+
+priv fn legend(a: App, mut v: ui.View<Msg>) {
+    let st = ink(mut v, 11.5, F_TEXT, INK_FAINT)
+    v.row("leyenda", ui.Box { h: .Fixed { pt: 20.0 }, align: .Center, gap: 6.0 }) { mut v =>
+        let n = if a.look == .Age { AGES.len() } else { disk.KIND_COUNT }
+        for i in 0..n {
+            if i > 0u64 { v.spacer("h$i", .Fixed { pt: 4.0 }, .Fixed { pt: 1.0 }) }
+            let (rgb, name) = if a.look == .Age { (age_ink(AGES[i]), age_label(AGES[i])) } else {
+                let k = disk.Kind.from_code(i.to_u8())
+                (kind_ink(k), k.label())
+            }
+            swatch(mut v, "m$i", rgb)
+            v.text("t$i", name, st)
+        }
+    }
+}
+
+/// Una línea «nombre … valor» del panel.
+priv fn fact(mut v: ui.View<Msg>, key: str, name: str, value: str) {
+    let gray = faint(mut v)
+    let st = ink(mut v, 12.5, F_TEXT, INK)
+    v.row(key, ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+        v.text("n", name, gray)
+        v.space()
+        v.text("v", value, st)
+    }
+}
+
+/// Algo que conviene saber, con la flecha roja de la portada.
+priv fn note(mut v: ui.View<Msg>, key: str, text: str) {
+    let arrow = ink(mut v, 12.0, F_TEXT, RED)
+    let st = ink(mut v, 12.5, F_TEXT, INK)
+    v.row(key, ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+        v.text("f", "▸", arrow)
+        v.text("t", text, st)
+    }
+}
+
+priv const INNER_W: f32 = PANEL_W
+priv const PAIR_W: f32 = (PANEL_W - 8.0) * 0.5
+
+priv fn selection(a: App, mut v: ui.View<Msg>) {
+    // Siempre lo mismo sobre lo que actúan los botones y las teclas. Lo señalado va al pie.
+    let id = a.picked ?? a.at
+    let n = a.tree.node(id)
+    let title = ui.Font.sized(16.0, F_BOLD)
+    v.col("seleccion", ui.Box { gap: 6.0 }) { mut v =>
+        v.row("nombre", ui.Box { align: .Center, gap: 9.0 }) { mut v =>
+            swatch(mut v, "color", a.ink_of(id))
+            v.text("n", fit(mut v, shown_name(a.tree, id), title, INNER_W - 24.0), v.style(ui.Style { color: .Some(tone(0xffffffu32)), font: title }))
+        }
+        let small = ui.Font.sized(12.0, F_TEXT)
+        v.text("donde", fit_end(mut v, a.tree.path(id), small, INNER_W), faint(mut v))
+        let mother = if id == disk.ROOT { n } else { a.tree.node(n.parent) }
+        let size = a.size_of(id)
+        let whole = if a.apparent { mother.apparent } else { mother.disk }
+        if id != disk.ROOT {
+            v.row("parte", ui.Box { h: .Fixed { pt: 26.0 }, align: .Center, gap: 8.0 }) { mut v =>
+                stamp(mut v, "cuanto", disk.human_percent(size, whole))
+                v.text("de", "de su carpeta", soft(mut v))
+            }
+        }
+        fact(mut v, "ocupa", if a.apparent { "contenido" } else { "ocupa" }, disk.human_size(size))
+        fact(mut v, "otro", if a.apparent { "ocupa" } else { "contenido" }, disk.human_size(if a.apparent { n.disk } else { n.apparent }))
+        if n.is_dir() { fact(mut v, "archivos", "archivos", disk.human_count(n.files.to_u64())) }
+        fact(mut v, "cambio", "último cambio", disk.human_age(n.mtime, a.now))
+        fact(mut v, "tipo", "tipo", n.kind().label())
+        if n.reclaim() is .Some(why) { note(mut v, "recuperable", "recuperable: ${why.label()}") }
+        if n.has(disk.F_OTHER_FS) { note(mut v, "fuera", "está en otro disco: no se escanea") }
+        if n.has(disk.F_ERROR) { note(mut v, "sin-leer", "no se pudo leer entera") }
+        v.row("acciones", ui.Box { gap: 8.0, pad: ui.Insets.xy(0.0, 6.0) }) { mut v =>
+            let on = a.mark_of(id) is .Some(_)
+            // La carpeta escaneada no se puede quitar.
+            if id != disk.ROOT { press(mut v, "marcar", if on { "DESMARCAR" } else { "MARCAR" }, if on { .Plain } else { .Risky }, PAIR_W, .ToggleMark) }
+            press(mut v, "ver", "ABRIR CARPETA", .Plain, PAIR_W, .ShowOutside)
+        }
+    }
+}
+
+/// Una fila que se pulsa: texto a la izquierda, tamaño a la derecha.
+priv fn list_row(mut v: ui.View<Msg>, key: str, label: str, detail: str, size: str, move msg: Msg) {
+    let st = v.style(ui.Style { hover_bg: .Some(tone(PLATE)), radius: 2.0, pad: ui.Insets.xy(0.0, 4.0) })
+    let name = ui.Font.sized(12.5, F_TEXT)
+    let sized = v.measure_text(size, name)
+    let main = v.style(ui.Style { color: .Some(tone(INK)), font: name })
+    let gray = faint(mut v)
+    v.col(key, ui.Box { style: st, gap: 1.0 }) { mut v =>
+        v.row("l", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            v.text("n", fit_end(mut v, label, name, INNER_W - sized - 22.0), main)
+            v.space()
+            v.text("s", size, main)
+        }
+        if detail != "" { v.text("d", detail, gray) }
+    }
+    v.on_click(move msg)
+}
+
+/// La ruta de `id` a partir de la raíz escaneada.
+priv fn App.short_path(a: App, id: u32) -> str {
+    let full = a.tree.path(id)
+    let from = if a.root == "/" { 1u64 } else { a.root.len() + 1u64 }
+    if from < full.len() { full[from..full.len()].clone() } else { full }
+}
+
+priv fn side_panel(a: App, mut v: ui.View<Msg>) {
+    let gray = faint(mut v)
+    v.stack("panel", ui.Box { w: .Fixed { pt: PANEL_W }, h: .Fill }) { mut v =>
+        v.scroll("rollo", ui.Box { h: .Fill, gap: 20.0 }) { mut v =>
+            selection(a, mut v)
+            v.col("disco", ui.Box { gap: 7.0 }) { mut v =>
+                heading(mut v, "t", "DISCO")
+                if a.space is .Some(s) {
+                    let used = s.used().to_f64() / std.f64.max(s.total.to_f64(), 1.0)
+                    gauge(mut v, "barra", used.to_f32(), INNER_W)
+                    fact(mut v, "libre", "libre ahora", "${disk.human_size(s.available)} de ${disk.human_size(s.total)}")
+                    if a.marks.len() > 0u64 { fact(mut v, "luego", "libre sin lo marcado", disk.human_size(s.available + a.marked_total())) }
+                } else {
+                    v.text("nada", "no se pudo consultar", gray)
+                }
+            }
+            if a.marks.len() > 0u64 {
+                v.col("marcas", ui.Box { gap: 3.0 }) { mut v =>
+                    v.row("t", ui.Box { h: .Fixed { pt: 22.0 }, align: .Center, gap: 9.0 }) { mut v =>
+                        heading(mut v, "t", "MARCADO")
+                        stamp(mut v, "suma", disk.human_size(a.marked_total()))
+                    }
+                    for i in 0..std.num.min(a.marks.len(), 6u64) {
+                        list_row(mut v, "m$i", a.short_path(a.marks[i].node), "", disk.human_size(a.marks[i].size), .Pick { node: a.marks[i].node })
+                    }
+                    if a.marks.len() > 6u64 { v.text("resto", "y ${a.marks.len() - 6u64} más", gray) }
+                    v.row("botones", ui.Box { gap: 8.0, pad: ui.Insets.xy(0.0, 6.0) }) { mut v =>
+                        press(mut v, "revisar", "REVISAR Y QUITAR", .Main, PAIR_W, .Review)
+                        press(mut v, "ninguna", "DESMARCAR TODO", .Plain, PAIR_W, .UnmarkAll)
+                    }
+                }
+            }
+            if a.hints.len() > 0u64 {
+                v.col("pistas", ui.Box { gap: 3.0 }) { mut v =>
+                    heading(mut v, "t", "VALE LA PENA MIRAR")
+                    for i in 0..a.hints.len() {
+                        let h = a.hints[i]
+                        list_row(mut v, "p$i", a.short_path(h.id), h.why.label(), disk.human_size(h.size), .Pick { node: h.id })
+                    }
+                }
+            }
+            if a.tree.errors > 0u64 {
+                v.text("errores", "sin leer: ${plural(a.tree.errors, "carpeta o archivo", "carpetas o archivos")}", gray)
+            }
+        }
+    }
+}
+
+/// «1 elemento», «3 elementos».
+priv fn plural(n: u64, one: str, many: str) -> str { if n == 1u64 { "1 $one" } else { "${disk.human_count(n)} $many" } }
+
+/// Un tamaño que no se parte entre el número y la unidad.
+priv fn glued(bytes: u64) -> str { disk.human_size(bytes).replace(" ", "\u{a0}") }
+
+/// Lo que hay bajo el puntero, en una línea.
+priv fn App.pointed(a: App) -> Option<str> {
+    if a.screen != .Explore { return .None }
+    let .Some(h) = a.hover else { return .None }
+    if h >= a.tiles.len() { return .None }
+    let t = a.tiles[h]
+    let what = if t.kind is .Others { count } { "$count elementos pequeños de ${a.short_path(t.node)}" } else { a.short_path(t.node) }
+    .Some("$what     ${a.weight_text(t.weight)}")
+}
+
+/// Teclas y lo que hacen, en dos grises.
+priv fn hints(mut v: ui.View<Msg>, pairs: [(str, str)]) {
+    let key = ink(mut v, 12.0, F_TEXT, 0xd0d0d0u32)
+    let what = faint(mut v)
+    v.row("teclas", ui.Box { w: .Hug, align: .Center, gap: 7.0 }) { mut v =>
+        for i in 0..pairs.len {
+            if i > 0u64 { v.spacer("h$i", .Fixed { pt: 9.0 }, .Fixed { pt: 1.0 }) }
+            v.text("k$i", pairs[i].0, key)
+            v.text("v$i", pairs[i].1, what)
+        }
+    }
+}
+
+/// El pie: un aviso si lo hay, si no lo que señala el puntero, si no las teclas de la pantalla.
+priv fn footer(a: App, mut v: ui.View<Msg>) {
+    v.row("pie", ui.Box { h: .Fixed { pt: FOOT_H }, align: .Center, pad: ui.Insets.xy(EDGE, 0.0) }) { mut v =>
+        if a.notice != "" { note(mut v, "aviso", a.notice); return }
+        if a.pointed() is .Some(text) {
+            let font = ui.Font.sized(12.5, F_TEXT)
+            note(mut v, "senalado", fit_end(mut v, text, font, v.vp().w - 70.0))
+            return
+        }
+        match a.screen {
+            .Explore => {
+                if !a.ready { if a.scanning { hints(mut v, [("esc", "detener"), ("q", "salir")]) } else { hints(mut v, [("r", "escanear"), ("q", "salir")]) } }
+                else if a.typing { hints(mut v, [("enter", "ver resultado"), ("esc", "quitar filtro")]) }
+                else if v.vp().w < 1180.0 { hints(mut v, [("espacio", "marcar"), ("enter", "entrar"), ("retroceso", "subir"), ("/", "filtrar"), ("c", "revisar"), ("?", "ayuda")]) }
+                else { hints(mut v, [("espacio", "marcar"), ("enter", "entrar"), ("retroceso", "subir"), ("flechas", "moverse"), ("/", "filtrar"), ("c", "revisar"), ("r", "reescanear"), ("?", "ayuda")]) }
+            }
+            .Review => hints(mut v, [("enter", "continuar"), ("m", "papelera"), ("p", "borrar para siempre"), ("esc", "volver")])
+            .Confirm => hints(mut v, [("esc", "volver")])
+            .Running => ()
+            .Done => hints(mut v, [("enter", "volver al mapa"), ("r", "reescanear")])
+            .Help => hints(mut v, [("esc", "cerrar")])
+        }
+    }
+}
+
+/// Columna de la izquierda, hueco y columna de la derecha: así van las secciones de la portada.
+priv const SIDE_W: f32 = 236.0
+priv const SIDE_GAP: f32 = 44.0
+
+/// Ancho de la columna de la derecha.
+priv fn main_w(v: ui.View<Msg>) -> f32 { std.f32.min(v.vp().w - EDGE * 2.0 - SIDE_W - SIDE_GAP, 760.0) }
+
+/// Lo que `open_sheet` deja abierto y `end_sheet` cierra.
+priv struct Page { around: ui.Group, page: ui.Group, body: ui.Group }
+
+/// La forma de todas las pantallas que no son el mapa: título y explicación a la izquierda, y lo
+/// que se maneja a la derecha, bajo la marca. Quien la abre la cierra con `end_sheet`.
+priv fn open_sheet(mut v: ui.View<Msg>, title: str, lines: [str]) -> Page {
+    let head = ink(mut v, 21.0, F_HEAD, 0xffffffu32)
+    let body = ink(mut v, 13.0, F_TEXT, INK_SOFT)
+    let wide = main_w(v)
+    let high = v.vp().h > 700.0
+    let around = v.open_col("centro", ui.Box { h: .Fill, gap: if high { 56.0 } else { 28.0 }, pad: ui.Insets.xy(EDGE, 10.0) })
+    wordmark(mut v)
+    let page = v.open_row("hoja", ui.Box { h: .Hug, gap: SIDE_GAP })
+    v.col("lado", ui.Box { w: .Fixed { pt: SIDE_W }, h: .Hug, gap: 14.0 }) { mut v =>
+        v.text_box("titulo", title, .Fixed { pt: SIDE_W }, .Hug, head)
+        for i in 0..lines.len { if lines[i] != "" { v.text_box("l$i", lines[i], .Fixed { pt: SIDE_W }, .Hug, body) } }
+    }
+    let main = v.open_col("cuerpo", ui.Box { w: .Fixed { pt: wide }, h: .Hug, gap: 16.0 })
+    Page { around: move around, page: move page, body: move main }
+}
+
+priv fn end_sheet(mut v: ui.View<Msg>, move g: Page) {
+    let Page { around, page, body } = move g
+    v.end(move body)
+    v.end(move page)
+    v.end(move around)
+}
+
+/// Alto de una lista de `rows` filas sin que la hoja se salga de la ventana.
+priv fn list_h(v: ui.View<Msg>, rows: u64, each: f32) -> f32 {
+    std.f32.min(rows.to_f32() * each, std.f32.max(v.vp().h - 300.0, 90.0))
+}
+
+priv fn review(a: App, mut v: ui.View<Msg>) {
+    let wide = main_w(v)
+    let gray = faint(mut v)
+    let warn = ink(mut v, 12.0, F_TEXT, RED_TEXT)
+    let name_font = ui.Font.sized(13.0, F_TEXT)
+    let main = v.style(ui.Style { color: .Some(tone(INK)), font: name_font })
+    let blocked = a.trash_blocked()
+    let open = open_sheet(mut v, "REVISAR LO MARCADO", [
+        "${plural(a.marks.len(), "elemento", "elementos")}, ${glued(a.marked_total())}.",
+        if a.how == .Trash { "Se puede recuperar desde la papelera. El espacio no se libera hasta vaciarla." } else { "No se puede deshacer. Antes de empezar se pide confirmación." },
+    ])
+    v.row("como", ui.Box { gap: 20.0, align: .Center }) { mut v =>
+        tab(mut v, "papelera", "A LA PAPELERA", a.how == .Trash, .UseTrash)
+        tab(mut v, "siempre", "BORRAR PARA SIEMPRE", a.how == .Forever, .UseForever)
+    }
+    v.scroll("lista", ui.Box { h: .Fixed { pt: list_h(v, a.marks.len(), 44.0) } }) { mut v =>
+        for i in 0..a.marks.len() {
+            let m = a.marks[i]
+            v.row("f$i", ui.Box { h: .Fixed { pt: 44.0 }, align: .Center, gap: 16.0 }) { mut v =>
+                v.col("textos", ui.Box { w: .Fill, gap: 1.0 }) { mut v =>
+                    v.text("ruta", fit_end(mut v, m.target.path, name_font, wide - 210.0), main)
+                    let files = if m.target.is_dir { plural(m.files, "archivo", "archivos") } else { "archivo" }
+                    if a.how == .Trash && m.no_trash is .Some(why) { v.text("nota", "no puede ir a la papelera: $why", warn) }
+                    else { v.text("nota", files, gray) }
+                }
+                v.text("peso", disk.human_size(m.size), main)
+                tab(mut v, "quitar", "DESMARCAR", false, .Unmark { ix: i })
+            }
+        }
+    }
+    v.row("botones", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        press(mut v, "volver", "VOLVER", .Plain, 110.0, .Escape)
+        v.space()
+        if a.how == .Forever { press(mut v, "seguir", "CONTINUAR", .Risky, 210.0, .Commit) }
+        else if blocked == 0u64 { press(mut v, "seguir", "MOVER A LA PAPELERA", .Main, 210.0, .Commit) }
+        else { v.text("bloqueo", if blocked == 1u64 { "1 no puede ir a la papelera" } else { "$blocked no pueden ir a la papelera" }, warn) }
+    }
+    end_sheet(mut v, move open)
+}
+
+/// El botón que borra queda lejos del «Continuar» de la pantalla anterior: un doble clic allí no
+/// puede acabar aquí. Enter tampoco hace nada.
+priv fn confirm(a: App, mut v: ui.View<Msg>) {
+    let wide = main_w(v)
+    let font = ui.Font.sized(13.0, F_TEXT)
+    let main = v.style(ui.Style { color: .Some(tone(INK)), font })
+    let open = open_sheet(mut v, if a.marks.len() == 1u64 { "¿BORRAR 1 ELEMENTO PARA SIEMPRE?" } else { "¿BORRAR ${a.marks.len()} ELEMENTOS PARA SIEMPRE?" }, [
+        "Son ${glued(a.marked_total())}. No pasan por la papelera y no se pueden recuperar.",
+    ])
+    stamp(mut v, "sello", "NO SE PUEDE DESHACER")
+    v.scroll("lista", ui.Box { h: .Fixed { pt: list_h(v, a.marks.len(), 24.0) } }) { mut v =>
+        for i in 0..a.marks.len() {
+            v.row("r$i", ui.Box { h: .Fixed { pt: 24.0 }, align: .Center }) { mut v =>
+                v.text("ruta", fit_end(mut v, a.marks[i].target.path, font, wide - 100.0), main)
+                v.space()
+                v.text("peso", disk.human_size(a.marks[i].size), soft(mut v))
+            }
+        }
+    }
+    v.row("botones", ui.Box { gap: 8.0 }) { mut v =>
+        press(mut v, "borrar", "BORRAR PARA SIEMPRE", .Risky, 210.0, .Confirmed)
+        v.space()
+        press(mut v, "volver", "VOLVER", .Main, 110.0, .Escape)
+    }
+    end_sheet(mut v, move open)
+}
+
+priv fn running(a: App, mut v: ui.View<Msg>) {
+    let wide = main_w(v)
+    let body = soft(mut v)
+    let open = open_sheet(mut v, if a.how == .Trash { "MOVIENDO A LA PAPELERA" } else { "BORRANDO" }, ["Si lo detienes, lo que falta se queda como está."])
+    let whole = std.num.max(a.outcomes.len(), 1u64)
+    gauge(mut v, "barra", a.finished.to_f32() / whole.to_f32(), wide)
+    v.text("van", "${a.finished} de ${plural(a.outcomes.len(), "elemento", "elementos")}", ink(mut v, 13.0, F_TEXT, INK))
+    if a.how == .Forever { v.text("archivos", "archivos y carpetas borrados: ${disk.human_count(a.erased)}", body) }
+    press(mut v, "parar", if a.stop_work { "DETENIENDO…" } else { "DETENER" }, .Plain, 130.0, .StopWork)
+    end_sheet(mut v, move open)
+}
+
+priv fn done(a: App, mut v: ui.View<Msg>) {
+    let wide = main_w(v)
+    let body = soft(mut v)
+    let font = ui.Font.sized(13.0, F_TEXT)
+    let main = v.style(ui.Style { color: .Some(tone(INK)), font })
+    let bad = ink(mut v, 12.0, F_TEXT, RED_TEXT)
+    let good: u64 = 0
+    let size: u64 = 0
+    for o in a.outcomes { if o.settled && o.why is .None { good += 1u64; size += o.size } }
+    let what = if a.how == .Trash { "En la papelera" } else { "Borrado" }
+    let free = if a.how == .Trash { "El espacio se libera al vaciar la papelera." }
+        else if a.space is .Some(s) && a.freed_from is .Some(was) { "Espacio libre: ${glued(s.available)}, ${glued(s.available.saturating_sub(was.available))} más que antes." }
+        else { "" }
+    let open = open_sheet(mut v, if good == a.outcomes.len() { "LISTO" } else if good == 0u64 { "NO SE QUITÓ NADA" } else { "SE QUITÓ UNA PARTE" }, [
+        "$what: $good de ${plural(a.outcomes.len(), "elemento", "elementos")}, ${glued(size)}.", free,
+    ])
+    v.scroll("lista", ui.Box { h: .Fixed { pt: list_h(v, a.outcomes.len(), 40.0) } }) { mut v =>
+        for i in 0..a.outcomes.len() {
+            let o = a.outcomes[i]
+            v.col("f$i", ui.Box { h: .Fixed { pt: 40.0 }, gap: 1.0 }) { mut v =>
+                v.text("ruta", fit_end(mut v, o.path, font, wide - 12.0), main)
+                if !o.settled { v.text("nota", "sin tocar", body) }
+                else if o.why is .Some(why) { v.text("nota", fit(mut v, why, font, wide - 12.0), bad) }
+                else { v.text("nota", if a.how == .Trash { "en la papelera" } else { "borrado" }, ink(mut v, 12.0, F_TEXT, GOOD)) }
+            }
+        }
+    }
+    v.row("botones", ui.Box { gap: 8.0 }) { mut v =>
+        press(mut v, "otra", "REESCANEAR", .Plain, 130.0, .Rescan)
+        v.space()
+        press(mut v, "mapa", "VOLVER AL MAPA", .Main, 170.0, .Escape)
+    }
+    end_sheet(mut v, move open)
+}
+
+priv const HELP: [(str, str); 21] = [
+    ("clic", "elegir"), ("doble clic o enter", "entrar en la carpeta"), ("retroceso, u", "subir una carpeta"),
+    ("rueda", "entrar o salir"), ("alt + ← →", "atrás y adelante"), ("flechas, h j k l", "moverse entre piezas"),
+    ("tab, mayús + tab", "siguiente o anterior por tamaño"), ("espacio, x, ctrl + clic", "marcar o desmarcar"),
+    ("c", "revisar lo marcado"), ("!", "desmarcar todo"), ("/", "filtrar por nombre"), ("t", "tamaño, archivos o antigüedad"),
+    ("d", "espacio ocupado o contenido"), ("i", "contar archivos ocultos"), ("[  ]  −  +", "menos o más niveles"),
+    ("o", "abrir en el gestor de archivos"), ("r", "reescanear"), ("g", "escanear el disco entero"),
+    ("esc", "deshacer lo último: filtro, escaneo, selección"), ("?", "esta ayuda"), ("q", "salir"),
+]
+
+priv fn help(mut v: ui.View<Msg>) {
+    let key = ink(mut v, 12.5, F_TEXT, INK)
+    let body = soft(mut v)
+    let open = open_sheet(mut v, "TECLAS Y RATÓN", ["Las piezas rayadas se pueden recuperar: son cachés, dependencias y resultados de compilación que se vuelven a generar.", "Las piezas en rojo macizo están marcadas para quitar."])
+    v.scroll("lista", ui.Box { h: .Fixed { pt: std.f32.min(HELP.len().to_f32() * 24.0, std.f32.max(v.vp().h - (if v.vp().h > 700.0 { 160.0 } else { 130.0 }), 120.0)) } }) { mut v =>
+        for i in 0..HELP.len() {
+            v.row("k$i", ui.Box { h: .Fixed { pt: 24.0 }, align: .Center }) { mut v =>
+                v.text_box("k", HELP[i].0, .Fixed { pt: 200.0 }, .Hug, key)
+                v.text("v", HELP[i].1, body)
+            }
+        }
+    }
+    end_sheet(mut v, move open)
+}
+
+/// Una hoja con la gota impresa a la derecha de lo que se cuenta.
+priv fn open_waiting(mut v: ui.View<Msg>, title: str, lines: [str]) -> (Page, ui.Group, ui.Group) {
+    let room = main_w(v) - DROP_W - 40.0
+    let page = open_sheet(mut v, title, lines)
+    let both = v.open_row("ambos", ui.Box { h: .Hug, gap: 40.0 })
+    let left = v.open_col("datos", ui.Box { w: .Fixed { pt: room }, h: .Hug, gap: 16.0 })
+    (move page, move both, move left)
+}
+
+priv fn end_waiting(a: App, mut v: ui.View<Msg>, move g: (Page, ui.Group, ui.Group)) {
+    let (page, both, left) = move g
+    v.end(move left)
+    if !a.drop.is_none() { v.image("gota", ui.Size { w: DROP_W, h: DROP_H }, a.drop) }
+    v.end(move both)
+    end_sheet(mut v, move page)
+}
+
+/// Primer escaneo, o su fallo: aún no hay mapa.
+priv fn waiting(a: App, mut v: ui.View<Msg>) {
+    let wide = main_w(v)
+    let font = ui.Font.sized(13.0, F_TEXT)
+    let white = ink(mut v, 13.0, F_TEXT, INK)
+    let room = wide - DROP_W - 40.0
+    if a.failed is .Some(why) {
+        let open = open_waiting(mut v, "NO HAY NADA QUE MOSTRAR", ["No se pudo escanear la carpeta."])
+        v.text("donde", fit_end(mut v, a.root, font, room), white)
+        v.text("por", why, ink(mut v, 13.0, F_TEXT, RED_TEXT))
+        press(mut v, "otra", "ESCANEAR", .Main, 130.0, .Rescan)
+        end_waiting(a, mut v, move open)
+        return
+    }
+    let open = open_waiting(mut v, "ESCANEANDO", ["Solo se leen nombres y tamaños. No se toca nada."])
+    v.text("donde", fit_end(mut v, a.root, font, room), white)
+    v.col("cuentas", ui.Box { w: .Fixed { pt: 300.0 }, gap: 7.0 }) { mut v =>
+        fact(mut v, "archivos", "archivos", disk.human_count(a.counts.files))
+        fact(mut v, "carpetas", "carpetas", disk.human_count(a.counts.dirs))
+        fact(mut v, "ocupan", "ocupan", disk.human_size(a.counts.bytes))
+        if a.counts.errors > 0u64 { fact(mut v, "errores", "sin leer", disk.human_count(a.counts.errors)) }
+    }
+    press(mut v, "parar", "DETENER", .Plain, 130.0, .Escape)
+    end_waiting(a, mut v, move open)
+}
+
+priv fn bind(mut v: ui.View<Msg>, ch: u8, move msg: Msg) { v.key(.Char { ch: ch.to_u32() }, ui.Mods {}, move msg) }
+
+/// Los signos pueden llegar con mayúsculas o AltGr según el teclado.
+priv fn bind_sign(mut v: ui.View<Msg>, ch: u8, msg: Msg) {
+    let k: ui.KeyIn = .Char { ch: ch.to_u32() }
+    v.key(k, ui.Mods {}, msg.clone())
+    v.key(k, ui.Mods { shift: true }, msg.clone())
+    v.key(k, ui.Mods { opt: true }, msg.clone())
+}
+
+priv fn keys(a: App, mut v: ui.View<Msg>) {
+    let none = ui.Mods {}
+    v.key(.Escape, none, .Escape)
+    if a.typing {
+        v.key(.Enter, none, .EndFilter)
+        return
+    }
+    match a.screen {
+        .Running | .Confirm => return
+        .Review => {
+            v.key(.Enter, none, .Commit)
+            bind(mut v, 'm', .UseTrash)
+            bind(mut v, 'p', .UseForever)
+            bind_sign(mut v, '!', .UnmarkAll)
+        }
+        .Done => {
+            v.key(.Enter, none, .Escape)
+            bind(mut v, 'r', .Rescan)
+        }
+        .Help => bind_sign(mut v, '?', .Help)
+        .Explore => {
+            v.key(.Space, none, .ToggleMark)
+            v.key(.Enter, none, .Open)
+            v.key(.Backspace, none, .Up)
+            v.key(.Tab, none, .Sibling { step: 1i32 })
+            v.key(.Tab, ui.Mods { shift: true }, .Sibling { step: -1i32 })
+            v.key(.Left, none, .Move { dx: -1i32, dy: 0i32 })
+            v.key(.Right, none, .Move { dx: 1i32, dy: 0i32 })
+            v.key(.Up, none, .Move { dx: 0i32, dy: -1i32 })
+            v.key(.Down, none, .Move { dx: 0i32, dy: 1i32 })
+            v.key(.Left, ui.Mods { opt: true }, .Back)
+            v.key(.Right, ui.Mods { opt: true }, .Forward)
+            bind(mut v, 'x', .ToggleMark)
+            bind(mut v, 'u', .Up)
+            bind(mut v, 'h', .Move { dx: -1i32, dy: 0i32 })
+            bind(mut v, 'l', .Move { dx: 1i32, dy: 0i32 })
+            bind(mut v, 'k', .Move { dx: 0i32, dy: -1i32 })
+            bind(mut v, 'j', .Move { dx: 0i32, dy: 1i32 })
+            bind(mut v, 't', .NextLook)
+            bind(mut v, 'd', .ToggleApparent)
+            bind(mut v, 'i', .ToggleHidden)
+            bind(mut v, 'c', .Review)
+            bind(mut v, 'r', .Rescan)
+            bind(mut v, 'g', .WholeDisk)
+            bind(mut v, 'o', .ShowOutside)
+            bind_sign(mut v, '/', .StartFilter)
+            bind_sign(mut v, '[', .Shallower)
+            bind_sign(mut v, ']', .Deeper)
+            bind_sign(mut v, '-', .Shallower)
+            bind_sign(mut v, '+', .Deeper)
+            bind_sign(mut v, '!', .UnmarkAll)
+            bind_sign(mut v, '?', .Help)
+        }
+    }
+    bind(mut v, 'q', .Quit)
+}
+
+fn draw(a: App, mut v: ui.View<Msg>) {
+    keys(a, mut v)
+    let st = v.style(ui.Style { bg: .Some(tone(PAPER)) })
+    v.col("raiz", ui.Box { w: .Fill, h: .Fill, style: st }) { mut v =>
+        if !a.ready {
+            waiting(a, mut v)
+            footer(a, mut v)
+            return
+        }
+        match a.screen {
+            .Explore => {
+                top_bar(a, mut v)
+                v.row("cuerpo", ui.Box { h: .Fill, pad: ui.Insets.xy(EDGE, 0.0) }) { mut v =>
+                    mosaic(a, mut v)
+                    v.space()
+                    side_panel(a, mut v)
+                }
+            }
+            .Review => review(a, mut v)
+            .Confirm => confirm(a, mut v)
+            .Running => running(a, mut v)
+            .Done => done(a, mut v)
+            .Help => help(mut v)
+        }
+        footer(a, mut v)
+    }
+}

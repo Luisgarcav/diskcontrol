@@ -1,0 +1,626 @@
+/// Lo que la ventana sabe y cómo cambia. Aquí no se dibuja ni se toca el disco, salvo la
+/// identificación de lo que se marca; los trabajos largos salen por `outbox`.
+namespace diskcontrol
+
+/// Qué se ve en el centro.
+@derive(Copy, Eq, Show)
+enum Screen { Explore, Review, Confirm, Running, Done, Help }
+
+/// Qué miden el área y el color de las piezas.
+@derive(Copy, Eq, Show)
+enum Look { Size, Files, Age }
+
+/// Pausa que separa un gesto de rueda del siguiente.
+const WHEEL_REST_NS: u64 = 180_000_000u64
+
+/// Encargos para la tarea de fondo.
+enum Job {
+    Scan { root: str, hidden: bool }
+    Remove { targets: Vec<disk.Target>, how: disk.How, fence: disk.Fence }
+    /// Abre una carpeta en el gestor de archivos.
+    Show { path: str }
+}
+
+/// Lo que la tarea de fondo contesta.
+enum Report {
+    Scanned { tree: disk.Tree, notes: Vec<str>, mounts: Vec<disk.Mount>, space: Option<disk.Space>, now: i64 }
+    ScanStopped
+    ScanFailed { why: str }
+    /// Terminó con el elemento `index` de la lista; `why` si no se pudo quitar.
+    Removed { index: u64, why: Option<str> }
+    AllRemoved { space: Option<disk.Space> }
+    ShowFailed
+}
+
+/// Algo marcado para quitar.
+struct Mark {
+    node: u32
+    target: disk.Target
+    size: u64
+    files: u64
+    /// Por qué no puede ir a la papelera, si es el caso.
+    no_trash: Option<str>
+}
+
+/// Cómo acabó cada elemento de un borrado.
+struct Outcome { path: str, size: u64, node: u32, why: Option<str> = .None, settled: bool = false }
+
+struct App {
+    root: str
+    fence: disk.Fence
+    tree: disk.Tree
+    /// Hay un árbol escaneado que mostrar.
+    ready: bool = false
+    mounts: Vec<disk.Mount> = []
+    space: Option<disk.Space> = .None
+    notes: Vec<str> = []
+    /// Hora del escaneo: contra ella se miden las antigüedades.
+    now: i64 = 0i64
+
+    screen: Screen = .Explore
+    /// La carpeta que llena el mosaico.
+    at: u32 = disk.ROOT
+    picked: Option<u32> = .None
+    /// Pieza bajo el puntero, como posición en `tiles`.
+    hover: Option<u64> = .None
+    behind: Vec<u32> = []
+    ahead: Vec<u32> = []
+
+    look: Look = .Size
+    apparent: bool = false
+    hidden: bool = true
+    depth: u8 = 4u8
+
+    /// El campo del filtro está abierto y recibe las teclas.
+    typing: bool = false
+    query: str = ""
+    query_rev: u64 = 0u64
+    filter: Option<disk.Filter> = .None
+
+    marks: Vec<Mark> = []
+    how: disk.How = .Trash
+    outcomes: Vec<Outcome> = []
+    finished: u64 = 0u64
+    freed_from: Option<disk.Space> = .None
+    hints: Vec<disk.Hint> = []
+
+    scanning: bool = true
+    failed: Option<str> = .None
+    counts: disk.Counts = disk.Counts {}
+    erased: u64 = 0u64
+    /// Aviso de una línea; se borra con la siguiente acción.
+    notice: str = ""
+
+    wheel_ns: u64 = 0u64
+    win_w: f32 = 0.0
+    win_h: f32 = 0.0
+    tiles: Vec<disk.Tile> = []
+    /// El mosaico impreso, tal como está en la ventana.
+    print: Print = Print {}
+    /// La gota de la pantalla de espera.
+    drop: ui.ImageId = ui.ImageId.none()
+    outbox: Vec<Job> = []
+    /// Pide que se detenga el escaneo o el borrado en curso.
+    stop_scan: bool = false
+    stop_work: bool = false
+}
+
+enum Msg {
+    Tick
+    Resized { w: f32, h: f32 }
+    Hover { ix: Option<u64> }
+    Click { ix: Option<u64>, twice: bool }
+    MarkTile { ix: u64 }
+    Wheel { ix: Option<u64>, into: bool, at_ns: u64 }
+    Pick { node: u32 }
+    Go { node: u32 }
+    Open
+    Up
+    Back
+    Forward
+    Move { dx: i32, dy: i32 }
+    Sibling { step: i32 }
+    SetLook { ix: u64 }
+    NextLook
+    Deeper
+    Shallower
+    ToggleApparent
+    ToggleHidden
+    StartFilter
+    FocusFilter
+    Query { text: str }
+    RunFilter { rev: u64 }
+    EndFilter
+    Escape
+    ToggleMark
+    Unmark { ix: u64 }
+    UnmarkAll
+    Review
+    UseTrash
+    UseForever
+    Commit
+    Confirmed
+    StopWork
+    Rescan
+    WholeDisk
+    ShowOutside
+    Help
+    Quit
+}
+
+fn App.new(root: str, move fence: disk.Fence) -> App {
+    App { root: root.clone(), fence, tree: disk.Tree.empty(root) }
+}
+
+fn App.metric(a: App) -> disk.Metric {
+    if a.look == .Files { .Files } else if a.apparent { .Apparent } else { .Disk }
+}
+
+/// El peso de un nodo escrito como se está midiendo ahora.
+fn App.weight_text(a: App, w: u64) -> str {
+    if a.look == .Files { if w == 1u64 { "1 archivo" } else { "${disk.human_count(w)} archivos" } } else { disk.human_size(w) }
+}
+
+fn App.size_of(a: App, id: u32) -> u64 { a.tree.node(id).weight(if a.apparent { .Apparent } else { .Disk }) }
+
+/// Hay algo en marcha que la ventana debe ir contando.
+fn App.busy(a: App) -> bool { a.scanning || a.screen == .Running }
+
+fn App.marked_total(a: App) -> u64 {
+    let sum: u64 = 0
+    for m in a.marks { sum += m.size }
+    sum
+}
+
+/// Posición de la marca de `id` mismo, sin mirar a sus madres.
+fn App.mark_of(a: App, id: u32) -> Option<u64> {
+    for i in 0..a.marks.len() { if a.marks[i].node == id { return .Some(i) } }
+    .None
+}
+
+/// `id` está marcado, o dentro de algo marcado.
+fn App.covered(a: App, id: u32) -> bool {
+    for m in a.marks { if a.tree.is_inside(id, m.node) { return true } }
+    false
+}
+
+/// Recalcula las piezas. Lo llama todo lo que cambie el árbol, la carpeta o la medida.
+fn App.relayout(mut a: App) {
+    a.tiles = if a.ready { a.lay(mosaic_area(a.win_w, a.win_h)) } else { [] }
+    a.hover = .None
+}
+
+fn App.lay(a: App, area: disk.Rect) -> Vec<disk.Tile> {
+    disk.layout(a.tree, a.at, area, a.metric(), disk.LayoutOptions { max_depth: a.depth })
+}
+
+priv fn App.refilter(mut a: App) {
+    a.filter = if a.query == "" || !a.ready { .None } else { .Some(disk.filter(a.tree, a.query)) }
+}
+
+/// Cambia de carpeta sin tocar el historial.
+priv fn App.show(mut a: App, node: u32, picked: Option<u32>) {
+    a.at = node
+    a.picked = picked
+    a.relayout()
+}
+
+fn App.go(mut a: App, node: u32) {
+    if !a.ready || node == a.at || !a.tree.node(node).is_dir() { return }
+    a.behind.push(a.at)
+    a.ahead.clear()
+    a.show(node, .None)
+}
+
+fn App.up(mut a: App) {
+    if a.at == disk.ROOT { return }
+    let from = a.at
+    a.behind.push(from)
+    a.ahead.clear()
+    a.show(a.tree.node(from).parent, .Some(from))
+}
+
+/// Un árbol nuevo: conserva la carpeta, la selección y las marcas que sigan existiendo.
+priv fn App.adopt(mut a: App, move tree: disk.Tree) {
+    let at_path = a.tree.path_bytes(a.at)
+    let picked_path: Option<std.bytes.Bytes> = match a.picked {
+        .Some(p) => .Some(a.tree.path_bytes(p))
+        .None => .None
+    }
+    a.tree = move tree
+    a.ready = true
+    if a.tree.hidden_counted != a.hidden { a.tree.total_up(a.hidden) }
+    a.behind.clear()
+    a.ahead.clear()
+    a.at = a.tree.find_path(at_path) ?? disk.ROOT
+    if !a.tree.node(a.at).is_dir() { a.at = disk.ROOT }
+    a.picked = match picked_path {
+        .Some(p) => a.tree.find_path(p)
+        .None => .None
+    }
+    let kept: Vec<Mark> = []
+    let old = move a.marks
+    a.marks = []
+    for m in move old {
+        let .Some(node) = a.tree.find_path(m.target.path) else { continue }
+        let n = a.tree.node(node)
+        kept.push(Mark { node, size: n.disk, files: n.files.to_u64(), ..m })
+    }
+    a.marks = move kept
+    a.refresh()
+}
+
+/// Rehace lo que depende de los totales.
+priv fn App.refresh(mut a: App) {
+    a.hints = disk.hints(a.tree, 6u64)
+    a.refilter()
+    a.relayout()
+}
+
+/// Incorpora una respuesta de la tarea de fondo.
+fn App.receive(mut a: App, move r: Report) {
+    match move r {
+        .Scanned { tree, notes, mounts, space, now } => {
+            a.scanning = false
+            a.failed = .None
+            a.notes = move notes
+            a.mounts = move mounts
+            a.space = space
+            a.now = now
+            // Hasta aquí seguía a la vista el árbol anterior, quizá con otra raíz.
+            a.root = tree.root.clone()
+            a.fence.root = tree.root.clone()
+            a.adopt(move tree)
+        }
+        .ScanStopped => {
+            a.scanning = false
+            a.notice = "Escaneo detenido"
+            if !a.ready { a.failed = .Some("Se detuvo el escaneo.") }
+        }
+        .ScanFailed { why } => {
+            a.scanning = false
+            if a.ready { a.notice = "No se pudo reescanear: $why" } else { a.failed = .Some(why) }
+        }
+        .Removed { index, why } => {
+            a.outcomes[index].settled = true
+            a.outcomes[index].why = why
+            a.finished += 1u64
+        }
+        .AllRemoved { space } => a.settle(space)
+        .ShowFailed => a.notice = "No se pudo abrir el gestor de archivos"
+    }
+}
+
+/// Terminó un borrado: lo quitado sale del árbol y de las marcas.
+priv fn App.settle(mut a: App, space: Option<disk.Space>) {
+    let left: Vec<Mark> = []
+    let old = move a.marks
+    a.marks = []
+    for m in move old {
+        let gone = false
+        for o in a.outcomes { if o.node == m.node && o.settled && o.why is .None { gone = true } }
+        if !gone { left.push(m) }
+    }
+    a.marks = move left
+    for o in a.outcomes {
+        if !o.settled || o.why is .Some(_) { continue }
+        if a.tree.is_inside(a.at, o.node) { a.at = a.tree.node(o.node).parent }
+        if a.picked is .Some(p) { if a.tree.is_inside(p, o.node) { a.picked = .None } }
+        a.tree.forget(o.node)
+    }
+    a.behind.clear()
+    a.ahead.clear()
+    a.tree.total_up(a.hidden)
+    a.space = space
+    a.screen = .Done
+    a.refresh()
+}
+
+/// Marca o desmarca `id`, o explica por qué no.
+fn App.toggle_mark(mut a: App, id: u32) needs { std.os.Libc } {
+    if !a.ready || id == disk.ROOT { return }
+    if a.mark_of(id) is .Some(i) {
+        let _ = (try a.marks.remove(i)).ok()
+        return
+    }
+    if a.covered(id) {
+        a.notice = "Ya está dentro de una carpeta marcada"
+        return
+    }
+    let path = a.tree.path(id)
+    if disk.refusal(path, a.fence, a.mounts) is .Some(why) {
+        a.notice = "No se puede marcar: $why"
+        return
+    }
+    let target: disk.Target = match disk.identify(path) {
+        .Ok(t) => t
+        .Err(why) => {
+            a.notice = "No se puede marcar: $why"
+            return
+        }
+    }
+    let n = a.tree.node(id)
+    // Lo que ya estaba marcado dentro queda absorbido.
+    let kept: Vec<Mark> = []
+    let old = move a.marks
+    a.marks = []
+    for m in move old { if !a.tree.is_inside(m.node, id) { kept.push(m) } }
+    kept.push(Mark { node: id, target, size: n.disk, files: n.files.to_u64(), no_trash: disk.trash_refusal(path, a.fence) })
+    a.marks = move kept
+}
+
+/// Cuántas marcas impiden usar la papelera.
+fn App.trash_blocked(a: App) -> u64 {
+    let n: u64 = 0
+    for m in a.marks { if m.no_trash is .Some(_) { n += 1u64 } }
+    n
+}
+
+priv fn App.start_scan(mut a: App, root: str) {
+    if a.scanning || a.screen == .Running { return }
+    a.scanning = true
+    a.failed = .None
+    a.counts = disk.Counts {}
+    a.outbox.push(.Scan { root: root.clone(), hidden: a.hidden })
+}
+
+priv fn App.start_removal(mut a: App) {
+    if a.marks.len() == 0u64 || a.scanning { return }
+    let targets: Vec<disk.Target> = []
+    a.outcomes = []
+    for m in a.marks {
+        targets.push(m.target.clone())
+        a.outcomes.push(Outcome { path: m.target.path.clone(), size: m.size, node: m.node })
+    }
+    a.finished = 0u64
+    a.erased = 0u64
+    a.freed_from = a.space
+    a.screen = .Running
+    a.outbox.push(.Remove { targets, how: a.how, fence: a.fence.clone() })
+}
+
+/// La pieza que lleva la selección, si se ve.
+priv fn App.picked_tile(a: App) -> Option<u64> {
+    let .Some(p) = a.picked else { return .None }
+    for i in 0..a.tiles.len() {
+        if a.tiles[i].node == p && !(a.tiles[i].kind is .Others { .. }) { return .Some(i) }
+    }
+    .None
+}
+
+/// Mueve la selección a la hermana más cercana en esa dirección.
+fn App.move_pick(mut a: App, dx: i32, dy: i32) {
+    let .Some(from) = a.picked_tile() else {
+        if a.tiles.len() > 0u64 && !(a.tiles[0].kind is .Others { .. }) { a.picked = .Some(a.tiles[0].node) }
+        return
+    }
+    let me = a.tiles[from]
+    let cx = me.rect.x + me.rect.w * 0.5
+    let cy = me.rect.y + me.rect.h * 0.5
+    let mother = a.tree.node(me.node).parent
+    let best: Option<u32> = .None
+    let best_cost: f32 = 1.0e12
+    for t in a.tiles {
+        if t.node == me.node || t.kind is .Others { .. } || a.tree.node(t.node).parent != mother { continue }
+        // Distancia del borde de una al de la otra en la dirección, y desvío en la transversal.
+        let (ahead, aside): (f32, f32) = if dx != 0i32 {
+            let gap = if dx > 0i32 { t.rect.x - (me.rect.x + me.rect.w) } else { me.rect.x - (t.rect.x + t.rect.w) }
+            (gap, std.f32.max(std.f32.max(t.rect.y - cy, cy - (t.rect.y + t.rect.h)), 0.0))
+        } else {
+            let gap = if dy > 0i32 { t.rect.y - (me.rect.y + me.rect.h) } else { me.rect.y - (t.rect.y + t.rect.h) }
+            (gap, std.f32.max(std.f32.max(t.rect.x - cx, cx - (t.rect.x + t.rect.w)), 0.0))
+        }
+        if ahead < -2.0 { continue }
+        let cost = ahead + aside * 2.0
+        if cost < best_cost {
+            best_cost = cost
+            best = .Some(t.node)
+        }
+    }
+    if best is .Some(b) { a.picked = .Some(b) }
+}
+
+/// Pasa a la siguiente hermana por tamaño, dando la vuelta.
+fn App.sibling(mut a: App, step: i32) {
+    if !a.ready { return }
+    let mother = match a.picked {
+        .Some(p) => if p == disk.ROOT { a.at } else { a.tree.node(p).parent }
+        .None => a.at
+    }
+    let kids = a.tree.ranked(mother, a.metric())
+    if kids.len() == 0u64 { return }
+    let i: u64 = if step > 0i32 { 0u64 } else { kids.len() - 1u64 }
+    if a.picked is .Some(p) {
+        for k in 0..kids.len() {
+            if kids[k].id == p { i = if step > 0i32 { (k + 1u64) % kids.len() } else { (k + kids.len() - 1u64) % kids.len() } }
+        }
+    }
+    a.picked = .Some(kids[i].id)
+}
+
+/// La carpeta a la que se entra desde la pieza `ix`.
+priv fn App.folder_of(a: App, ix: u64) -> u32 {
+    let t = a.tiles[ix]
+    if t.kind is .File { a.tree.node(t.node).parent } else { t.node }
+}
+
+/// La carpeta de primer nivel, dentro de la vista, que contiene la pieza `ix`.
+priv fn App.first_step(a: App, ix: u64) -> u32 {
+    let n = a.folder_of(ix)
+    while n != a.at && a.tree.node(n).parent != a.at && n != disk.ROOT { n = a.tree.node(n).parent }
+    n
+}
+
+priv fn App.escape(mut a: App) {
+    match a.screen {
+        .Help => a.screen = .Explore
+        .Review => a.screen = .Explore
+        .Confirm => a.screen = .Review
+        .Done => a.screen = .Explore
+        .Running => ()
+        .Explore => {
+            if a.typing || a.query != "" {
+                a.typing = false
+                a.query = ""
+                a.filter = .None
+            } else if a.scanning {
+                a.stop_scan = true
+            } else if a.picked is .Some(_) {
+                a.picked = .None
+            } else {
+                a.up()
+            }
+        }
+    }
+}
+
+/// Atiende un mensaje. Los efectos sobre la ventana salen por `cmds`.
+fn update(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.os.Libc } {
+    if !(msg is .Tick || msg is .Hover { .. } || msg is .Resized { .. } || msg is .RunFilter { .. }) { a.notice = "" }
+    match move msg {
+        .Tick => ()
+        .Resized { w, h } => {
+            if w != a.win_w || h != a.win_h {
+                a.win_w = w
+                a.win_h = h
+                a.relayout()
+            }
+        }
+        .Hover { ix } => a.hover = ix
+        .Click { ix, twice } => {
+            a.typing = false
+            let .Some(i) = ix else { a.picked = .None; return }
+            if i >= a.tiles.len() { return }
+            if twice { a.go(a.folder_of(i)) }
+            else if a.tiles[i].kind is .Others { .. } { a.picked = if a.tiles[i].node == a.at { .None } else { .Some(a.tiles[i].node) } }
+            else { a.picked = .Some(a.tiles[i].node) }
+        }
+        .MarkTile { ix } => {
+            if ix < a.tiles.len() && !(a.tiles[ix].kind is .Others { .. }) {
+                a.picked = .Some(a.tiles[ix].node)
+                a.toggle_mark(a.tiles[ix].node)
+            }
+        }
+        .Wheel { ix, into, at_ns } => {
+            // Un gesto de rueda manda muchos avisos seguidos y debe mover un solo nivel.
+            let fresh = at_ns >= a.wheel_ns + WHEEL_REST_NS
+            a.wheel_ns = at_ns
+            if !fresh { return }
+            if !into { a.up() } else if ix is .Some(i) { if i < a.tiles.len() { a.go(a.first_step(i)) } }
+        }
+        .Pick { node } => {
+            // Lleva a la carpeta que lo contiene, para que se vea dónde está.
+            a.picked = .Some(node)
+            if a.picked_tile() is .None {
+                a.go(a.tree.node(node).parent)
+                a.picked = .Some(node)
+            }
+        }
+        .Go { node } => a.go(node)
+        // Solo en el mapa: un Enter que llega tarde, con otra pantalla ya abierta, no confirma nada.
+        .Open => if a.screen == .Explore {
+            if a.picked is .Some(p) { a.go(if a.tree.node(p).is_dir() { p } else { a.tree.node(p).parent }) }
+        }
+        .Up => a.up()
+        .Back => {
+            if (try a.behind.pop()).ok() is .Some(n) {
+                a.ahead.push(a.at)
+                a.show(n, .None)
+            }
+        }
+        .Forward => {
+            if (try a.ahead.pop()).ok() is .Some(n) {
+                a.behind.push(a.at)
+                a.show(n, .None)
+            }
+        }
+        .Move { dx, dy } => a.move_pick(dx, dy)
+        .Sibling { step } => a.sibling(step)
+        .SetLook { ix } => {
+            a.look = if ix == 0u64 { .Size } else if ix == 1u64 { .Files } else { .Age }
+            a.relayout()
+        }
+        .NextLook => {
+            a.look = match a.look { .Size => .Files, .Files => .Age, .Age => .Size }
+            a.relayout()
+        }
+        .Deeper => if a.depth < 6u8 { a.depth += 1u8; a.relayout() }
+        .Shallower => if a.depth > 1u8 { a.depth -= 1u8; a.relayout() }
+        .ToggleApparent => {
+            a.apparent = !a.apparent
+            a.relayout()
+        }
+        .ToggleHidden => {
+            a.hidden = !a.hidden
+            if a.ready {
+                a.tree.total_up(a.hidden)
+                if !a.hidden && disk.has_hidden_part(a.tree, a.at) { a.at = disk.ROOT }
+                a.refresh()
+            }
+        }
+        .StartFilter => {
+            if a.ready && a.screen == .Explore {
+                a.typing = true
+                cmds.send(.FocusFilter)
+            }
+        }
+        .FocusFilter => cmds.focus(filter_id())
+        .Query { text } => {
+            a.query = text
+            a.query_rev += 1u64
+            cmds.after(std.time.millis(140), .RunFilter { rev: a.query_rev })
+        }
+        .RunFilter { rev } => if rev == a.query_rev { a.refilter() }
+        .EndFilter => {
+            a.typing = false
+            a.refilter()
+        }
+        .Escape => a.escape()
+        .ToggleMark => {
+            if a.screen != .Explore { return }
+            if a.picked is .Some(p) { a.toggle_mark(p) }
+            else if a.at != disk.ROOT { a.toggle_mark(a.at) }
+            else { a.notice = "Elige algo para marcarlo" }
+        }
+        .Unmark { ix } => {
+            if ix < a.marks.len() { let _ = (try a.marks.remove(ix)).ok() }
+            if a.marks.len() == 0u64 && a.screen == .Review { a.screen = .Explore }
+        }
+        .UnmarkAll => {
+            a.marks.clear()
+            if a.screen == .Review { a.screen = .Explore }
+        }
+        .Review => {
+            if a.marks.len() == 0u64 { a.notice = "No hay nada marcado" }
+            else if a.scanning { a.notice = "Espera a que termine el escaneo" }
+            else { a.screen = .Review; a.typing = false }
+        }
+        .UseTrash => a.how = .Trash
+        .UseForever => a.how = .Forever
+        .Commit => a.commit()
+        .Confirmed => if a.screen == .Confirm { a.start_removal() }
+        .StopWork => a.stop_work = true
+        .Rescan => {
+            if a.screen == .Done { a.screen = .Explore }
+            a.start_scan(a.root.clone())
+        }
+        .WholeDisk => if a.root != "/" && a.screen == .Explore { a.start_scan("/") }
+        .ShowOutside => {
+            let id = a.picked ?? a.at
+            if a.ready { a.outbox.push(.Show { path: a.tree.path(if a.tree.node(id).is_dir() { id } else { a.tree.node(id).parent }) }) }
+        }
+        .Help => a.screen = if a.screen == .Help { .Explore } else if a.screen == .Explore { .Help } else { a.screen }
+        .Quit => cmds.quit()
+    }
+}
+
+/// Papelera: se hace ya, porque se puede deshacer. Borrar para siempre pasa por otra pantalla.
+priv fn App.commit(mut a: App) {
+    if a.screen != .Review { return }
+    if a.how == .Forever { a.screen = .Confirm; return }
+    if a.trash_blocked() > 0u64 {
+        a.notice = "Hay elementos que no pueden ir a la papelera: quítalos o borra para siempre"
+        return
+    }
+    a.start_removal()
+}

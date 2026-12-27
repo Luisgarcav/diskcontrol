@@ -1,0 +1,47 @@
+#!/bin/sh
+# Descarga lo que el proyecto no guarda en su repositorio, siempre en la misma versión:
+#   pkg/                 paquetes `ui`, `abi` y `verify` de Blood (UI nativa), de la etiqueta v0.0.21
+#   vendor/wgpu-native   wgpu-native v29, la capa que dibuja con Vulkan en Linux
+#   .claude/skills/blood la guía del lenguaje para agentes; no se descarga, viene con Blood
+# `ui` va dentro del workspace porque Blood no permite que un paquete externo lea headers de
+# fuera de su carpeta, y los de wgpu-native no están en /usr/include.
+set -eu
+root=$(CDPATH='' cd -- "$(dirname "$0")/.." && pwd)
+blood_repo=https://github.com/anomalyco/blood.git
+blood_tag=v0.0.21
+blood_commit=37743b769c9addf5c6ed0357caede6d6e8979992
+wgpu_url=https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-x86_64-release.zip
+wgpu_sha=95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+if [ ! -f "$root/pkg/ui/package.blood" ]; then
+    echo "Descargando los paquetes de UI de Blood ($blood_tag)..."
+    git clone --quiet --depth 1 --branch "$blood_tag" --filter=blob:none --sparse "$blood_repo" "$tmp/blood" 2>/dev/null
+    got=$(git -C "$tmp/blood" rev-parse HEAD)
+    [ "$got" = "$blood_commit" ] || { echo "La etiqueta $blood_tag apunta a $got, se esperaba $blood_commit" >&2; exit 1; }
+    git -C "$tmp/blood" sparse-checkout set pkg/abi pkg/ui pkg/verify
+    mkdir -p "$root/pkg"
+    for p in abi ui verify; do
+        rm -rf "${root:?}/pkg/$p"
+        cp -r "$tmp/blood/pkg/$p" "$root/pkg/$p"
+    done
+    cp "$tmp/blood/LICENSE" "$root/pkg/LICENSE"
+    # Se copian enteros: sus `package.blood` exigen que existan también sus archivos de pruebas.
+fi
+
+if [ ! -f "$root/vendor/wgpu-native/lib/libwgpu_native.so" ]; then
+    [ "$(uname -m)" = x86_64 ] || { echo "Solo está fijada la versión x86_64 de wgpu-native" >&2; exit 1; }
+    echo "Descargando wgpu-native v29.0.1.1..."
+    curl -fsSL -o "$tmp/wgpu.zip" "$wgpu_url"
+    echo "$wgpu_sha  $tmp/wgpu.zip" | sha256sum -c --quiet -
+    mkdir -p "$root/vendor/wgpu-native"
+    bsdtar -xf "$tmp/wgpu.zip" -C "$root/vendor/wgpu-native"
+fi
+skill=$HOME/.blood/toolchains/$blood_tag/share/skill
+if [ -d "$skill" ] && [ ! -e "$root/.claude/skills/blood" ]; then
+    mkdir -p "$root/.claude/skills"
+    cp -r "$skill" "$root/.claude/skills/blood"
+fi
+echo "Listo. Compila con scripts/build"

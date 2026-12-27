@@ -1,0 +1,185 @@
+namespace disk
+
+/// Un nodo de prueba: su madre, su nombre y lo que ocupa si es archivo (0 = carpeta).
+priv struct Seed { parent: u32, name: str, size: u64 }
+
+/// Arma un árbol a mano. Los hijos de una misma madre deben ir seguidos.
+priv fn grow(seeds: Vec<Seed>) -> disk.Tree {
+    let t = Tree.empty("/raiz")
+    t.dirs.clear()
+    for s in seeds {
+        let bytes: [u8] = s.name
+        let is_dir = s.size == 0u64
+        t.nodes.push(Node {
+            disk: s.size, apparent: s.size, mtime: 1i64, files: if is_dir { 0u32 } else { 1u32 }, name_off: t.names.len().to_u32(),
+            parent: s.parent, first: 0u32, count: 0u32, name_len: bytes.len.to_u16(),
+            flags: (if is_dir { F_DIR } else { 0u8 }) | (if bytes[0] == '.' { F_HIDDEN } else { 0u8 }),
+        })
+        t.names.push_bytes(bytes)
+    }
+    for i in 1..t.nodes.len() {
+        let mother = t.nodes[i].parent.to_u64()
+        let m = t.nodes[mother]
+        if m.count == 0u32 { m.first = i.to_u32() }
+        m.count += 1u32
+        t.nodes[mother] = m
+    }
+    for i in 0..t.nodes.len() { if t.nodes[i].is_dir() { t.dirs.push(DirRow { node: i.to_u32(), own_disk: 0u64, own_mtime: 0i64 }) } }
+    t.total_up(true)
+    t
+}
+
+const MIB: u64 = 1_048_576u64
+
+/// 1 proyecto{ 3 target{7}, 4 Cargo.toml, 5 src{8} }  2 sin-manifiesto{ 6 target{9} }
+priv fn sample() -> disk.Tree {
+    grow([
+        Seed { parent: 0u32, name: "proyecto", size: 0u64 },
+        Seed { parent: 0u32, name: "sin-manifiesto", size: 0u64 },
+        Seed { parent: 1u32, name: "target", size: 0u64 },
+        Seed { parent: 1u32, name: "Cargo.toml", size: 1u64 },
+        Seed { parent: 1u32, name: "src", size: 0u64 },
+        Seed { parent: 2u32, name: "target", size: 0u64 },
+        Seed { parent: 3u32, name: "tmp", size: 0u64 },
+        Seed { parent: 5u32, name: "Main.rs", size: 5u64 },
+        Seed { parent: 6u32, name: "datos", size: 90u64 * MIB },
+        Seed { parent: 7u32, name: "objeto.o", size: 200u64 * MIB },
+    ])
+}
+
+test "target solo es recuperable junto a su Cargo.toml" {
+    let t = sample()
+    classify(mut t)
+    assert t.node(3u32).reclaim() == .Some(.BuildOutput)
+    assert t.node(6u32).reclaim() is .None
+    // Lo de dentro hereda el motivo, no toma el suyo.
+    assert t.node(7u32).reclaim() == .Some(.BuildOutput)
+    assert t.node(10u32).reclaim() == .Some(.BuildOutput)
+    // El tipo de primer nivel sale de su hijo reconocible.
+    assert t.node(1u32).kind() == .Code
+    assert t.node(2u32).kind() == .Other
+}
+
+test "una caché dentro no convierte a la carpeta en caché" {
+    let t = grow([
+        Seed { parent: 0u32, name: "lib", size: 0u64 },
+        Seed { parent: 1u32, name: "__pycache__", size: 0u64 },
+        Seed { parent: 1u32, name: "programa", size: 5u64 * MIB },
+        Seed { parent: 2u32, name: "a.pyc", size: MIB },
+    ])
+    classify(mut t)
+    assert t.node(1u32).kind() == .Other && t.node(3u32).kind() == .Other
+    assert t.node(2u32).kind() == .Cache && t.node(4u32).kind() == .Cache
+}
+
+test "las sugerencias no repiten una carpeta dentro de otra" {
+    let t = sample()
+    classify(mut t)
+    let h = hints(t, 6u64)
+    assert h.len() == 1u64
+    assert h[0].id == 3u32 && h[0].size == 200u64 * MIB
+}
+
+test "clase empaquetada de ida y vuelta" {
+    for k in 0..9u8 {
+        assert Kind.from_code(k).code() == k
+        let n = Node { disk: 0u64, apparent: 0u64, mtime: 0i64, files: 0u32, name_off: 0u32, parent: 0u32, first: 0u32, count: 0u32, name_len: 0u16, flags: 0u8, class: pack(Kind.from_code(k), .Some(Reclaim.from_code(k))) }
+        assert n.kind().code() == k
+        assert n.reclaim() is .Some(r) && r.code() == k
+    }
+}
+
+test "el filtro marca coincidencias, su contenido y quién las guarda" {
+    let t = sample()
+    let f = filter(t, "TARGET")
+    assert f.count == 2u64
+    assert f.bytes == 290u64 * MIB
+    assert f.hits[3] == HIT_MATCH && f.hits[7] == HIT_MATCH && f.hits[10] == HIT_MATCH
+    assert f.hits[1] == HIT_HOLDS && f.hits[0] == HIT_HOLDS
+    assert f.hits[5] == HIT_NONE && f.hits[8] == HIT_NONE
+    // Un archivo que coincide también señala a su carpeta.
+    let g = filter(t, "main")
+    assert g.count == 1u64 && g.hits[8] == HIT_MATCH && g.hits[5] == HIT_HOLDS && g.hits[1] == HIT_HOLDS
+    assert g.hits[2] == HIT_NONE
+}
+
+priv fn overlap(a: disk.Rect, b: disk.Rect) -> f32 {
+    let w = std.f32.min(a.x + a.w, b.x + b.w) - std.f32.max(a.x, b.x)
+    let h = std.f32.min(a.y + a.h, b.y + b.h) - std.f32.max(a.y, b.y)
+    if w <= 0.0 || h <= 0.0 { 0.0 } else { w * h }
+}
+
+test "squarify llena el área, respeta las proporciones y no solapa" {
+    let area = Rect { x: 10.0, y: 20.0, w: 600.0, h: 400.0 }
+    let weights: Vec<u64> = [600u64, 600u64, 400u64, 300u64, 200u64, 200u64, 100u64]
+    let rects = squarify(weights, area)
+    assert rects.len() == weights.len()
+    let sum: f32 = 0.0
+    for i in 0..rects.len() {
+        let r = rects[i]
+        sum += r.area()
+        let want = 240_000.0 * weights[i].to_f32() / 2400.0
+        assert (r.area() - want) < 1.0 && (want - r.area()) < 1.0
+        assert r.x >= 9.99 && r.y >= 19.99 && r.x + r.w <= 610.01 && r.y + r.h <= 420.01
+        for k in i + 1u64..rects.len() { assert overlap(r, rects[k]) < 0.05 }
+        let ratio = std.f32.max(r.w / r.h, r.h / r.w)
+        assert ratio < 3.0
+    }
+    assert sum > 239_999.0 && sum < 240_001.0
+}
+
+test "squarify aguanta casos extremos" {
+    assert squarify([], Rect { x: 0.0, y: 0.0, w: 10.0, h: 10.0 }).len() == 0u64
+    let flat = squarify([5u64, 1u64], Rect { x: 0.0, y: 0.0, w: 0.0, h: 10.0 })
+    assert flat.len() == 2u64 && flat[0].area() == 0.0
+    let huge = squarify([std.u64.MAX / 2u64, 1u64, 1u64], Rect { x: 0.0, y: 0.0, w: 800.0, h: 600.0 })
+    assert huge.len() == 3u64
+    for r in huge { assert r.w >= 0.0 && r.h >= 0.0 && r.x + r.w <= 800.01 && r.y + r.h <= 600.01 }
+}
+
+test "cada pieza queda dentro de su carpeta y el clic da con la más profunda" {
+    let t = sample()
+    let area = Rect { x: 0.0, y: 0.0, w: 900.0, h: 600.0 }
+    let tiles = layout(t, ROOT, area, .Disk, LayoutOptions {})
+    assert tiles.len() > 4u64
+    let parents: Vec<Option<u64>> = []
+    for i in 0..t.nodes.len() { parents.push(.None) }
+    for i in 0..tiles.len() {
+        let x = tiles[i]
+        if x.kind == .Dir { parents[x.node.to_u64()] = .Some(i) }
+        let up = t.node(x.node).parent
+        if up == ROOT { continue }
+        let .Some(pi) = parents[up.to_u64()] else { assert false; return }
+        let p = tiles[pi]
+        assert x.rect.x >= p.rect.x && x.rect.y >= p.rect.y + p.header
+        assert x.rect.x + x.rect.w <= p.rect.x + p.rect.w + 0.01 && x.rect.y + x.rect.h <= p.rect.y + p.rect.h + 0.01
+    }
+    let last = tiles[tiles.len() - 1u64].rect
+    assert tile_at(tiles, last.x + last.w * 0.5, last.y + last.h * 0.5) is .Some(i) && i == tiles.len() - 1u64
+    assert tile_at(tiles, -5.0, 10.0) is .None
+}
+
+test "los hijos que sobran se juntan en una pieza" {
+    let seeds: Vec<Seed> = []
+    for i in 0..200u64 { seeds.push(Seed { parent: 0u32, name: "f$i", size: 1000u64 }) }
+    let t = grow(seeds)
+    let tiles = layout(t, ROOT, Rect { x: 0.0, y: 0.0, w: 1000.0, h: 800.0 }, .Disk, LayoutOptions { max_children: 10u64 })
+    assert tiles.len() == 11u64
+    let end = tiles[10]
+    assert end.kind is .Others { count } && count == 190u64
+    assert end.weight == 190_000u64
+}
+
+test "lo borrado desaparece de totales, sugerencias y filtro" {
+    let t = sample()
+    classify(mut t)
+    let before = t.node(ROOT).disk
+    t.forget(3u32)
+    t.total_up(true)
+    assert t.node(ROOT).disk == before - 200u64 * MIB
+    assert t.ranked(1u32, .Disk).len() == 2u64
+    assert hints(t, 6u64).len() == 0u64
+    let f = filter(t, "target")
+    assert f.count == 1u64 && f.hits[3] == HIT_NONE && f.hits[10] == HIT_NONE
+    assert t.child_named(1u32, "target") is .None
+}

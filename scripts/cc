@@ -1,0 +1,6 @@
+#!/bin/sh
+# Clang wrapper for Blood's native packages: Blood clears CPATH, so the pinned
+# wgpu-native in vendor/ has to be named here. See scripts/setup.
+root=$(CDPATH='' cd -- "$(dirname "$0")/.." && pwd)
+wgpu="$root/vendor/wgpu-native"
+exec clang -DUI_LINUX_HAS_WGPU=1 -I"$wgpu/include" -L"$wgpu/lib" -Wl,-rpath,"$wgpu/lib" "$@"

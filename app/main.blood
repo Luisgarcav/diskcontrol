@@ -1,0 +1,202 @@
+/// diskcontrol: qué ocupa el disco, como un mosaico.
+namespace diskcontrol
+
+priv const USAGE: str = "Uso: diskcontrol [RUTA]\n     diskcontrol --resumen [RUTA]\n\nMuestra qué ocupa RUTA (tu carpeta personal si no se indica).\n\n  --resumen   lo escribe en texto, sin abrir ventana\n  --ayuda     esta ayuda"
+
+/// Lo pedido en la línea de órdenes.
+struct Wanted { path: str = "", text: bool = false, help: bool = false, shot: bool = false, pose: str = "", wrong: str = "" }
+
+/// `args` sin el nombre del programa. Las opciones de captura son de la interfaz y se dejan pasar.
+fn parse_args(args: Vec<str>) -> Wanted {
+    let w = Wanted {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        i += 1u64
+        if a == "--ayuda" || a == "--help" || a == "-h" { w.help = true }
+        else if a == "--resumen" { w.text = true }
+        else if a == "--headless-render" { w.shot = true; i += 1u64 }
+        else if a == "--frames" { i += 1u64 }
+        else if a == "--pantalla" {
+            if i < args.len() { w.pose = args[i].clone() }
+            i += 1u64
+        }
+        else if a.starts_with("-") { w.wrong = "No conozco la opción $a" }
+        else if w.path != "" { w.wrong = "Indica una sola ruta" }
+        else { w.path = a.clone() }
+    }
+    w
+}
+
+/// Atiende un mensaje y pasa a la tarea de fondo lo que haya que pedirle.
+priv fn turn(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>, jobs: std.sync.Channel<Job>, out: std.sync.Channel<Report>, p: disk.Progress, w: disk.Work, host: u64, scale: f32)
+    needs { std.os.Libc, ui.WindowHost }
+{
+    if msg is .Tick {
+        a.counts = p.counts()
+        a.erased = w.done.load(.Relaxed)
+        loop {
+            match move out.try_recv() {
+                .Ok(r) => a.receive(move r)
+                .Err(_) => break
+            }
+        }
+    }
+    update(mut a, move msg, mut cmds)
+    a.develop(host, scale)
+    if a.stop_scan {
+        a.stop_scan = false
+        p.cancel.store(true, .Release)
+    }
+    if a.stop_work && a.screen == .Running { w.stop.store(true, .Release) }
+    let todo = move a.outbox
+    a.outbox = []
+    for job in move todo {
+        match job {
+            .Scan { .. } => p.reset()
+            .Remove { .. } => {
+                a.stop_work = false
+                w.done.store(0u64, .Relaxed)
+                w.stop.store(false, .Release)
+            }
+            .Show { .. } => ()
+        }
+        let _ = jobs.send(move job)
+    }
+}
+
+priv fn window_shell(a: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    sh.window_with(ui.app.MAIN, "diskcontrol", ui.app.WindowSpec {
+        kind: .Standard { initial_size: ui.app.Size.new(1280.0, 820.0), min: .Some(ui.app.Size.new(900.0, 560.0)) }
+        theme: .Dark
+    })
+    sh.on_change { info => .Resized { w: info.w, h: info.h } }
+    if a.busy() || a.outbox.len() > 0u64 { sh.every("latido", std.time.millis(100), .Tick) }
+}
+
+/// Dibuja `a` sin atender a nada: ni teclas, ni ratón, ni tarea de fondo. Es el camino de las
+/// capturas, porque el modo sin ventana de `pkg/ui` reproduce un guion de teclas (espacio entre
+/// ellas) y aquí el espacio marca para borrar. No declara `Eraser`: no podría borrar ni queriendo.
+fn run_still(move a: App, move fonts: ui.app.FontSet) -> u8 needs { ui.WindowHost } {
+    let app = move a
+    let opened = false
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    r.set_fonts(move fonts)
+    while r.next(mut app,
+        { s, mut sh => window_shell(s, mut sh) },
+        { _id, s, mut v => draw(s, mut v) },
+        { mut _s, move _m, mut _c => () },
+    ) {
+        if !opened {
+            if !r.is_open(ui.app.MAIN) { break }
+            opened = true
+            if r.window(ui.app.MAIN) is .Some(info) {
+                app.win_w = info.w
+                app.win_h = info.h
+                app.relayout()
+                app.develop(r.window_handle(ui.app.MAIN), info.scale)
+                r.invalidate(ui.app.MAIN)
+            }
+        }
+    }
+    r.close()
+    if opened { 0u8 } else { 2u8 }
+}
+
+priv fn run_window(move a: App, move fonts: ui.app.FontSet) -> u8
+    needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks, disk.VfsSys, disk.Eraser, ui.WindowHost }
+{
+    let jobs = std.sync.Channel.unbounded<Job>()
+    defer jobs.release()
+    let out = std.sync.Channel.unbounded<Report>()
+    defer out.release()
+    let p = disk.Progress.new()
+    let w = disk.Work.new()
+    let app = move a
+    let _ = jobs.send(.Scan { root: app.root.clone(), hidden: app.hidden })
+    let opened = false
+    let host: u64 = 0
+    let scale: f32 = 1.0
+    scope {
+        let back = fork { serve(jobs, out, p, w) }
+        let r = ui.app.Runner.open<ui.app.Main, Msg>()
+        r.set_fonts(move fonts)
+        while r.next(mut app,
+            { s, mut sh => window_shell(s, mut sh) },
+            { _id, s, mut v => draw(s, mut v) },
+            { mut s, move m, mut c => turn(mut s, move m, mut c, jobs, out, p, w, host, scale) },
+        ) {
+            if !opened {
+                if !r.is_open(ui.app.MAIN) { break }
+                opened = true
+            }
+            if r.window(ui.app.MAIN) is .Some(info) {
+                host = r.window_handle(ui.app.MAIN)
+                scale = info.scale
+            }
+        }
+        r.close()
+        // Lo que esté en marcha se detiene en cuanto pueda; nada queda a medias dentro de un archivo.
+        p.cancel.store(true, .Release)
+        w.stop.store(true, .Release)
+        jobs.close()
+        std.tasks.Task.join_ok(move back)
+    }
+    if opened { 0u8 } else { 2u8 }
+}
+
+/// La carpeta personal y la papelera, contra las que se juzga todo borrado.
+priv fn fence_for(root: str) -> disk.Fence needs { std.sys.Env, std.sys.Fs } {
+    let home = match std.sys.Env.var_non_empty("HOME") { .Some(h) => real_path(h) ?? h.clone(), .None => "/" }
+    let data = match std.sys.Env.var_non_empty("XDG_DATA_HOME") { .Some(d) => d.clone(), .None => "$home/.local/share" }
+    disk.Fence { root: root.clone(), home, trash: "$data/Trash" }
+}
+
+/// `path` absoluta y sin enlaces. `resolve` acepta rutas que no existen; quien lo necesite, que
+/// lo compruebe aparte.
+priv fn real_path(path: str) -> Option<str> needs { std.sys.Fs } {
+    (try { std.sys.Fs.resolve(path)? }).ok()
+}
+
+/// Donde están las tipografías: junto al programa, que vive en `out/`.
+priv fn fonts_dir() -> str needs { std.sys.Fs } {
+    let me = real_path("/proc/self/exe") ?? "out/diskcontrol"
+    let root = (try { std.path.parent(std.path.parent(me)?)? }).ok() ?? "."
+    "$root/assets/fonts"
+}
+
+/// La ruta real de una carpeta que existe.
+priv fn folder(path: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(full) = real_path(path) else { return .None }
+    let found = (try { std.sys.Fs.stat(full)?.kind is .Dir }).ok() ?? false
+    if found { .Some(full) } else { .None }
+}
+
+pub fn main() -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    let want = parse_args(std.os.args())
+    if want.help {
+        return if line(USAGE) { 0u8 } else { 1u8 }
+    }
+    if want.wrong != "" {
+        std.sys.Stdio.eprintln("${want.wrong}\n\n$USAGE")
+        return 2u8
+    }
+    let asked = if want.path != "" { want.path } else { std.sys.Env.var_non_empty("HOME") ?? "/" }
+    let .Some(root) = folder(asked) else {
+        std.sys.Stdio.eprintln("No existe o no es una carpeta: $asked")
+        return 1u8
+    }
+    provide { std.tasks.PoolTasks, disk.VfsSys, disk.DiskEraser, ui.WindowHost } {
+        if want.text { return summary(root) }
+        let fence = fence_for(root)
+        let app = App.new(root, move fence)
+        if want.shot {
+            app.receive(survey(root, true, disk.Progress.new()))
+            pose(mut app, want.pose)
+            return run_still(move app, lettering(fonts_dir()))
+        }
+        let code = run_window(move app, lettering(fonts_dir()))
+        if code == 2u8 { std.sys.Stdio.eprintln("No se pudo abrir la ventana. Prueba con: diskcontrol --resumen $root") }
+        code
+    }
+}

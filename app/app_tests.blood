@@ -1,0 +1,281 @@
+namespace diskcontrol
+
+priv fn put(path: str, size: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let v: Vec<u8> = []
+    v.resize_u8(size, 7u8)
+    std.sys.Fs.write(path, v)?
+}
+
+/// La app ya escaneada sobre una carpeta fija, siempre la misma: fuera del disco no cambia nada.
+///
+///     grande/{uno 400k, dentro/dos 300k}   mediano/tres 200k   chico 50k
+priv fn sample() -> App needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, disk.VfsSys } fails { std.sys.IoError } {
+    let dir = "/tmp/diskcontrol-pruebas/app"
+    std.sys.Fs.make_dir_all("$dir/grande/dentro")?
+    std.sys.Fs.make_dir_all("$dir/mediano")?
+    put("$dir/grande/uno", 400_000u64)?
+    put("$dir/grande/dentro/dos", 300_000u64)?
+    put("$dir/mediano/tres", 200_000u64)?
+    put("$dir/chico", 50_000u64)?
+    let a = App.new(dir, disk.Fence { root: dir.clone(), home: "/no-hay", trash: "/no-hay/.local/share/Trash" })
+    a.win_w = 1280.0
+    a.win_h = 820.0
+    a.receive(survey(dir, true, disk.Progress.new()))
+    assert a.ready && !a.scanning
+    a
+}
+
+priv fn at(a: App, path: str) -> u32 {
+    let full = "${a.root}/$path"
+    let .Some(id) = a.tree.find_path(full) else { assert false; return disk.ROOT }
+    id
+}
+
+priv fn App.say(mut a: App, move m: Msg) needs { std.os.Libc } {
+    let c = ui.Cmds.new<Msg>()
+    update(mut a, move m, mut c)
+}
+
+test "la línea de órdenes" {
+    let w = parse_args(["--resumen", "/usr"])
+    assert w.text && w.path == "/usr" && w.wrong == ""
+    let shot = parse_args(["/usr", "--headless-render", "x.png", "--frames", "3", "--pantalla", "ayuda"])
+    assert shot.shot && shot.path == "/usr" && shot.pose == "ayuda" && shot.wrong == ""
+    assert parse_args(["--borra-todo"]).wrong != ""
+    assert parse_args(["/a", "/b"]).wrong != ""
+    assert parse_args([]).path == ""
+}
+
+test "entrar, subir y volver por el historial" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, disk.VfsSys } {
+        let a = sample()?
+        let grande = at(a, "grande")
+        a.say(.Go { node: grande })
+        a.say(.Go { node: at(a, "grande/dentro") })
+        a.say(.Up)
+        assert a.at == grande && a.picked == .Some(at(a, "grande/dentro"))
+        a.say(.Up)
+        a.say(.Up)
+        assert a.at == disk.ROOT && a.picked == .Some(grande)
+        a.say(.Back)
+        assert a.at == grande
+        a.say(.Forward)
+        assert a.at == disk.ROOT
+        // Un archivo no es un sitio al que entrar.
+        a.say(.Go { node: at(a, "chico") })
+        assert a.at == disk.ROOT
+        // Tab sigue el orden de tamaño y da la vuelta.
+        a.picked = .None
+        a.say(.Sibling { step: 1i32 })
+        assert a.picked == .Some(grande)
+        a.say(.Sibling { step: -1i32 })
+        assert a.picked == .Some(at(a, "chico"))
+    }
+}
+
+test "marcar una carpeta absorbe lo marcado dentro" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, disk.VfsSys } {
+        let a = sample()?
+        a.toggle_mark(at(a, "grande/uno"))
+        a.toggle_mark(at(a, "chico"))
+        assert a.marks.len() == 2u64
+        a.toggle_mark(at(a, "grande"))
+        assert a.marks.len() == 2u64 && a.covered(at(a, "grande/dentro/dos"))
+        assert a.marked_total() == a.tree.node(at(a, "grande")).disk + a.tree.node(at(a, "chico")).disk
+        // Lo de dentro ya no se marca aparte.
+        a.toggle_mark(at(a, "grande/uno"))
+        assert a.marks.len() == 2u64 && a.notice != ""
+        a.toggle_mark(at(a, "grande"))
+        assert a.marks.len() == 1u64
+        // La carpeta escaneada, nunca.
+        a.toggle_mark(disk.ROOT)
+        assert a.marks.len() == 1u64
+        // Un escaneo nuevo conserva marcas y carpeta abierta.
+        a.say(.Go { node: at(a, "grande") })
+        a.receive(survey(a.root, true, disk.Progress.new()))
+        assert a.marks.len() == 1u64 && a.marks[0].node == at(a, "chico") && a.at == at(a, "grande")
+    }
+}
+
+test "la papelera sale sin más preguntas; borrar para siempre necesita confirmación" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, disk.VfsSys } {
+        let a = sample()?
+        a.say(.Review)
+        assert a.screen == .Explore
+        a.toggle_mark(at(a, "mediano"))
+        a.say(.Review)
+        a.say(.UseForever)
+        a.say(.Commit)
+        a.say(.Commit)
+        assert a.screen == .Confirm && a.outbox.len() == 0u64
+        a.say(.Escape)
+        a.say(.Confirmed)
+        assert a.screen == .Review && a.outbox.len() == 0u64
+        a.say(.UseTrash)
+        // Algo que no cabe en la papelera la bloquea entera.
+        a.marks[0].no_trash = .Some("ya está en la papelera")
+        a.say(.Commit)
+        assert a.screen == .Review && a.outbox.len() == 0u64
+        a.marks[0].no_trash = .None
+        a.say(.Commit)
+        assert a.screen == .Running && a.outbox.len() == 1u64
+        let .Remove { targets, how, fence } = a.outbox[0] else { assert false; return }
+        assert how == .Trash && targets.len() == 1u64 && targets[0].path == "${a.root}/mediano" && fence.root == a.root
+        // En marcha no se puede escanear, ni volver, ni empezar otro.
+        a.say(.Rescan)
+        a.say(.Escape)
+        a.say(.Commit)
+        assert a.screen == .Running && a.outbox.len() == 1u64
+    }
+}
+
+test "tras borrar, solo desaparece lo que salió bien" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, disk.VfsSys } {
+        let a = sample()?
+        let grande = at(a, "grande")
+        let chico = at(a, "chico")
+        let before = a.tree.node(disk.ROOT).disk
+        let freed = a.tree.node(grande).disk
+        a.toggle_mark(grande)
+        a.toggle_mark(chico)
+        a.say(.Go { node: at(a, "grande/dentro") })
+        a.say(.Review)
+        a.say(.Commit)
+        a.receive(.Removed { index: 0u64, why: .None })
+        a.receive(.Removed { index: 1u64, why: .Some("permiso denegado") })
+        a.receive(.AllRemoved { space: .None })
+        assert a.screen == .Done && a.finished == 2u64
+        assert a.tree.node(disk.ROOT).disk == before - freed
+        assert a.marks.len() == 1u64 && a.marks[0].node == chico
+        // Estaba dentro de lo borrado: sale a lo que queda.
+        assert a.at == disk.ROOT && a.behind.len() == 0u64
+        for t in a.tiles { assert t.node != grande }
+    }
+}
+
+test "teclas y ratón sobre la interfaz dibujada" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, disk.VfsSys } {
+        let a = sample()?
+        let w = ui.Scene.open<Msg>(256u64, 1280.0, 820.0)
+        w.prefer(.Instant)
+        let sh = ui.Window.headless(.Dark)
+        let text = ui.OutlineText {}
+        let _ = w.step_with(a, mut sh, text, draw)
+        let feed: [ui.Input; 2] = [.Key { key: .Tab }, .Key { key: .Space }]
+        for e in feed { poke(mut w, mut a, e) }
+        let grande = at(a, "grande")
+        assert a.picked == .Some(grande) && a.marks.len() == 1u64 && a.marks[0].node == grande
+
+        // Con el filtro abierto las letras son texto, no atajos.
+        poke(mut w, mut a, .Key { key: .Char { ch: '/' } })
+        assert a.typing
+        let _ = w.step_with(a, mut sh, text, draw)
+        poke(mut w, mut a, .Key { key: .Char { ch: 'x' } })
+        assert a.query == "x" && a.marks.len() == 1u64
+        poke(mut w, mut a, .Key { key: .Backspace })
+        poke(mut w, mut a, .Commit { text: "tres" })
+        assert a.query == "tres" && a.at == disk.ROOT
+        poke(mut w, mut a, .Key { key: .Enter })
+        assert !a.typing && a.filter is .Some(f) && f.count == 1u64
+        let _ = w.step_with(a, mut sh, text, draw)
+        poke(mut w, mut a, .Key { key: .Escape })
+        assert a.query == "" && a.filter is .None
+
+        // Un clic elige la pieza de debajo; el segundo entra en su carpeta.
+        let _ = w.step_with(a, mut sh, text, draw)
+        let ix: u64 = 0
+        for i in 0..a.tiles.len() { if a.tiles[i].node == at(a, "mediano/tres") { ix = i } }
+        let r = a.tiles[ix].rect
+        let x = EDGE + r.x + r.w * 0.5
+        let y = TOP_H + r.y + r.h * 0.5
+        poke(mut w, mut a, .Move { x, y })
+        assert a.hover == .Some(ix)
+        poke(mut w, mut a, .Down { x, y })
+        poke(mut w, mut a, .Up { x, y })
+        assert a.picked == .Some(at(a, "mediano/tres")) && a.at == disk.ROOT
+        poke(mut w, mut a, .Down { x, y })
+        poke(mut w, mut a, .Up { x, y })
+        assert a.at == at(a, "mediano")
+
+        // Un Enter del mapa que llega cuando la revisión aún no se ha dibujado no confirma nada.
+        poke(mut w, mut a, .Key { key: .Char { ch: 'c' } })
+        poke(mut w, mut a, .Key { key: .Enter })
+        assert a.screen == .Review && a.outbox.len() == 0u64
+        let _ = w.step_with(a, mut sh, text, draw)
+        // Y repetido las veces que sea no llega a borrar para siempre.
+        poke(mut w, mut a, .Key { key: .Char { ch: 'p' } })
+        for _ in 0..4u64 {
+            let _ = w.step_with(a, mut sh, text, draw)
+            poke(mut w, mut a, .Key { key: .Enter })
+        }
+        assert a.screen == .Confirm && a.outbox.len() == 0u64
+    }
+}
+
+priv fn poke(mut w: ui.Scene<Msg>, mut a: App, e: ui.Input) needs { std.os.Libc } {
+    w.input_with(mut a, e, { s, mut v => draw(s, mut v) }) { mut s, move m, move c =>
+        let cmds = move c
+        update(mut s, move m, mut cmds)
+        cmds
+    }
+}
+
+/// Lo que va dentro de una lista con desplazamiento puede quedar fuera: se llega con la rueda.
+priv fn inside_scroll(w: ui.Scene<Msg>, node: u32) -> bool {
+    let at = node
+    while at != ui.NO_NODE {
+        if w.slab.v.decl.kind[at.to_u64()] is ui.engine.Kind.Scroll { return true }
+        at = w.slab.v.decl.parent[at.to_u64()]
+    }
+    false
+}
+
+test "nada se sale a lo ancho y todos los botones caben en la ventana más pequeña" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, disk.VfsSys } {
+        for name in ["", "espera", "fallo", "archivos", "antiguedad", "ayuda", "marcas", "revisar", "confirmar", "curso", "hecho", "tres", "escribiendo"] {
+            let a = sample()?
+            pose(mut a, if name == "escribiendo" { "tres" } else { name })
+            a.typing = name == "escribiendo"
+            let w = ui.Scene.open<Msg>(256u64, 900.0, 560.0)
+            w.prefer(.Instant)
+            let sh = ui.Window.headless(.Dark)
+            let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+            for i in 0..w.slab.shown.presented.len() {
+                let r = w.slab.shown.presented[i]
+                assert r.x >= -0.5 && r.x + r.w <= 900.5
+                if w.slab.v.decl.kind[i] is ui.engine.Kind.Button {
+                    assert r.y + r.h <= 560.5 || inside_scroll(w, i.to_u32())
+                }
+            }
+        }
+    }
+}
+
+test "la lámina cubre el mosaico en cualquier escala y lo marcado sale en rojo" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, disk.VfsSys } {
+        let a = sample()?
+        let area = mosaic_area(a.win_w, a.win_h)
+        let mediano = at(a, "mediano")
+        for scale in [1.0f32, 1.25f32, 1.6f32, 2.0f32, 3.0f32] {
+            let cell = dot_px(scale).to_f32() / scale
+            let w = (area.w / cell).to_u32()
+            let h = (area.h / cell).to_u32()
+            for t in a.tiles {
+                // El punto del centro de cada pieza está dentro de la rejilla y lleva tinta o fondo.
+                assert t.rect.x + t.rect.w * 0.5 < w.to_f32() * cell && t.rect.y + t.rect.h * 0.5 < h.to_f32() * cell
+            }
+            let clean = impress(a.swatches(a.tiles, cell, w, h), w, h)
+            a.toggle_mark(mediano)
+            let marked = impress(a.swatches(a.tiles, cell, w, h), w, h)
+            a.toggle_mark(mediano)
+            assert reds(clean) == 0u64 && reds(marked) > 0u64
+        }
+    }
+}
+
+/// Puntos del rojo que solo lleva lo marcado.
+priv fn reds(px: Vec<u32>) -> u64 {
+    let n: u64 = 0
+    for c in px { if c == RED { n += 1u64 } }
+    n
+}

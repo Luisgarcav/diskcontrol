@@ -1,0 +1,88 @@
+/// Textos para personas: tamaños, cantidades y antigüedades.
+namespace disk
+
+/// `n` con un decimal si hace falta, sin pasar por coma flotante.
+priv fn push_scaled(mut out: str, bytes: u64, unit: u64, name: str) {
+    let whole = bytes / unit
+    let rest = bytes % unit
+    // Con unidades de hasta 2^50 el resto por diez cabe de sobra en 64 bits.
+    let tenth = (rest * 10u64) / unit
+    if whole >= 100u64 || tenth == 0u64 {
+        out.push("$whole $name")
+    } else {
+        out.push("$whole.$tenth $name")
+    }
+}
+
+/// Un tamaño en unidades binarias: `812 B`, `4.2 MiB`, `317 GiB`.
+pub fn human_size(bytes: u64) -> str {
+    let out: str = ""
+    if bytes < 1024u64 {
+        out.push("$bytes B")
+    } else if bytes < 1024u64 * 1024u64 {
+        push_scaled(mut out, bytes, 1024u64, "KiB")
+    } else if bytes < 1024u64 * 1024u64 * 1024u64 {
+        push_scaled(mut out, bytes, 1024u64 * 1024u64, "MiB")
+    } else if bytes < 1024u64 * 1024u64 * 1024u64 * 1024u64 {
+        push_scaled(mut out, bytes, 1024u64 * 1024u64 * 1024u64, "GiB")
+    } else {
+        push_scaled(mut out, bytes, 1024u64 * 1024u64 * 1024u64 * 1024u64, "TiB")
+    }
+    out
+}
+
+/// Una cantidad con separador de miles: `1,204,331`.
+pub fn human_count(n: u64) -> str {
+    let digits = "$n"
+    let len = digits.len()
+    let out: str = ""
+    for i in 0..len {
+        if i > 0u64 && (len - i) % 3u64 == 0u64 { out.push(",") }
+        out.push(digits[i..i + 1u64])
+    }
+    out
+}
+
+/// Porcentaje entero de `part` sobre `whole`; `<1` cuando no llega a uno pero hay algo.
+pub fn human_percent(part: u64, whole: u64) -> str {
+    if whole == 0u64 || part == 0u64 { return "0%" }
+    let p = (part.to_f64() / whole.to_f64() * 100.0)
+    if p < 1.0 { return "<1%" }
+    let n = p.to_u64()
+    "$n%"
+}
+
+pub const DAY_SECS: i64 = 86_400i64
+
+/// Tramos de antigüedad, del más reciente al más viejo.
+@derive(Copy, Eq)
+pub enum Age { Week, Month, HalfYear, Year, Older }
+
+pub fn Age.of(mtime: i64, now: i64) -> disk.Age {
+    let days = if now > mtime { (now - mtime) / DAY_SECS } else { 0i64 }
+    if days <= 7i64 { .Week }
+    else if days <= 30i64 { .Month }
+    else if days <= 182i64 { .HalfYear }
+    else if days <= 365i64 { .Year }
+    else { .Older }
+}
+
+/// Hace cuánto se escribió algo, con palabras.
+pub fn human_age(mtime: i64, now: i64) -> str {
+    if mtime <= 0i64 { return "fecha desconocida" }
+    let secs = if now > mtime { now - mtime } else { 0i64 }
+    let days = secs / DAY_SECS
+    if secs < 3600i64 { return "hace un momento" }
+    if days == 0i64 {
+        let h = secs / 3600i64
+        return if h == 1i64 { "hace 1 hora" } else { "hace $h horas" }
+    }
+    if days == 1i64 { return "ayer" }
+    if days < 60i64 { return "hace $days días" }
+    if days < 730i64 {
+        let m = days / 30i64
+        return "hace $m meses"
+    }
+    let y = days / 365i64
+    "hace $y años"
+}
