@@ -6,17 +6,21 @@ priv fn put(path: str, size: u64) needs { std.sys.Fs } fails { std.sys.IoError }
     std.sys.Fs.write(path, v)?
 }
 
-/// La app ya escaneada sobre una carpeta fija, siempre la misma: fuera del disco no cambia nada.
+/// Cada prueba tiene su carpeta fija para no escanear los archivos temporales de otra.
 ///
 ///     grande/{uno 400k, dentro/dos 300k}   mediano/tres 200k   chico 50k
-priv fn sample() -> App needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks, disk.VfsSys } fails { std.sys.IoError } {
-    let dir = "/tmp/diskcontrol-pruebas/app"
+priv fn sample_dir(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = "/tmp/diskcontrol-pruebas/app-$name"
     std.sys.Fs.make_dir_all("$dir/grande/dentro")?
     std.sys.Fs.make_dir_all("$dir/mediano")?
     put("$dir/grande/uno", 400_000u64)?
     put("$dir/grande/dentro/dos", 300_000u64)?
     put("$dir/mediano/tres", 200_000u64)?
     put("$dir/chico", 50_000u64)?
+    dir
+}
+
+priv fn scanned_app(dir: str) -> App needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks, disk.VfsSys } {
     let a = App.new(dir, disk.Fence { root: dir.clone(), home: "/no-hay", trash: "/no-hay/.local/share/Trash" })
     a.win_w = 1280.0
     a.win_h = 820.0
@@ -48,7 +52,7 @@ test "la línea de órdenes" {
 
 test "entrar, subir y volver por el historial" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, disk.VfsSys } {
-        let a = sample()?
+        let a = scanned_app(sample_dir("historial")?)
         let grande = at(a, "grande")
         a.say(.Go { node: grande })
         a.say(.Go { node: at(a, "grande/dentro") })
@@ -75,7 +79,7 @@ test "entrar, subir y volver por el historial" {
 
 test "marcar una carpeta absorbe lo marcado dentro" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, disk.VfsSys } {
-        let a = sample()?
+        let a = scanned_app(sample_dir("marcas")?)
         a.toggle_mark(at(a, "grande/uno"))
         a.toggle_mark(at(a, "chico"))
         assert a.marks.len() == 2u64
@@ -99,7 +103,7 @@ test "marcar una carpeta absorbe lo marcado dentro" {
 
 test "la papelera sale sin más preguntas; borrar para siempre necesita confirmación" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, disk.VfsSys } {
-        let a = sample()?
+        let a = scanned_app(sample_dir("confirmacion")?)
         a.say(.Review)
         assert a.screen == .Explore
         a.toggle_mark(at(a, "mediano"))
@@ -131,7 +135,7 @@ test "la papelera sale sin más preguntas; borrar para siempre necesita confirma
 
 test "tras borrar, solo desaparece lo que salió bien" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, disk.VfsSys } {
-        let a = sample()?
+        let a = scanned_app(sample_dir("borrado")?)
         let grande = at(a, "grande")
         let chico = at(a, "chico")
         let before = a.tree.node(disk.ROOT).disk
@@ -155,7 +159,7 @@ test "tras borrar, solo desaparece lo que salió bien" {
 
 test "teclas y ratón sobre la interfaz dibujada" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, disk.VfsSys } {
-        let a = sample()?
+        let a = scanned_app(sample_dir("entrada")?)
         let w = ui.Scene.open<Msg>(256u64, 1280.0, 820.0)
         w.prefer(.Instant)
         let sh = ui.Window.headless(.Dark)
@@ -232,8 +236,9 @@ priv fn inside_scroll(w: ui.Scene<Msg>, node: u32) -> bool {
 
 test "nada se sale a lo ancho y todos los botones caben en la ventana más pequeña" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, disk.VfsSys } {
+        let dir = sample_dir("ventana")?
         for name in ["", "espera", "fallo", "archivos", "antiguedad", "ayuda", "marcas", "revisar", "confirmar", "curso", "hecho", "tres", "escribiendo"] {
-            let a = sample()?
+            let a = scanned_app(dir)
             pose(mut a, if name == "escribiendo" { "tres" } else { name })
             a.typing = name == "escribiendo"
             let w = ui.Scene.open<Msg>(256u64, 900.0, 560.0)
@@ -253,7 +258,7 @@ test "nada se sale a lo ancho y todos los botones caben en la ventana más peque
 
 test "la lámina cubre el mosaico en cualquier escala y lo marcado sale en rojo" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, disk.VfsSys } {
-        let a = sample()?
+        let a = scanned_app(sample_dir("lamina")?)
         let area = mosaic_area(a.win_w, a.win_h)
         let mediano = at(a, "mediano")
         for scale in [1.0f32, 1.25f32, 1.6f32, 2.0f32, 3.0f32] {
